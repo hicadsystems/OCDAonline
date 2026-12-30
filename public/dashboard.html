@@ -7,7 +7,7 @@
   <meta name="robots" content="noindex">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#edf4f9">
-  <script>(function(){var t;try{t=localStorage.getItem("ocda-theme")}catch(e){}if(t!=="light"&&t!=="dark")t=window.matchMedia&&matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.setAttribute("data-theme",t)})();</script>
+  <script src="/script/theme-init.js"></script>
   <link rel="icon" href="/photos/favicon.ico" sizes="any">
   <link rel="apple-touch-icon" href="/photos/apple-touch-icon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -140,6 +140,7 @@
             <div class="field"><label for="pf-phone">Phone number</label><input id="pf-phone" readonly><span class="hint">To change your main number, contact the secretary.</span></div>
             <div class="field"><label for="pf-phoneNo2">Second phone number</label><input id="pf-phoneNo2" name="phoneNo2" type="tel"><div class="error"></div></div>
             <div class="field"><label for="pf-email">Email address</label><input id="pf-email" name="email" type="email"><div class="error"></div></div>
+            <div class="field" id="pf-currentWrap" hidden><label for="pf-currentPassword">Current password <span class="req" aria-hidden="true">*</span></label><input id="pf-currentPassword" type="password" autocomplete="current-password"><span class="hint">Needed to change your email address.</span><div class="error"></div></div>
             <div class="field"><label for="pf-sex">Sex <span class="req" aria-hidden="true">*</span></label><select id="pf-sex" name="sex"><option value="">Select</option><option value="M">Male</option><option value="F">Female</option></select><div class="error"></div></div>
             <div class="field"><label for="pf-title">Title</label><select id="pf-title" name="title"><option value="">None</option></select></div>
             <div class="field"><label for="pf-honTitle">Honorary title</label><select id="pf-honTitle" name="honTitle"><option value="">None</option></select></div>
@@ -155,6 +156,17 @@
             <button type="submit" class="btn btn-primary" id="saveProfileBtn">Save changes</button>
             <button type="button" class="btn btn-outline" id="cancelEditBtn">Cancel</button>
           </div>
+        </form>
+
+        <form id="passwordForm" class="panel" novalidate style="margin-top:var(--space-5)">
+          <h2>Change password</h2>
+          <div id="passwordAlert" class="alert"></div>
+          <div class="form-grid">
+            <div class="field"><label for="cp-currentPassword">Current password</label><input id="cp-currentPassword" type="password" autocomplete="current-password"><div class="error"></div></div>
+            <div class="field"><label for="cp-newPassword">New password</label><input id="cp-newPassword" type="password" autocomplete="new-password"><span class="hint">At least 8 characters. Not your name, phone number or a common word.</span><div class="error"></div></div>
+            <div class="field"><label for="cp-again">New password again</label><input id="cp-again" type="password" autocomplete="new-password"><div class="error"></div></div>
+          </div>
+          <button type="submit" class="btn btn-primary" id="changePasswordBtn">Change password</button>
         </form>
       </section>
 
@@ -222,8 +234,8 @@
   <script src="/script/site.js"></script>
   <script src="/script/dashboard.js"></script>
   <script src="/script/paginate.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.29/jspdf.plugin.autotable.min.js"></script>
+  <script src="/vendor/jspdf.umd.min.js"></script>
+  <script src="/vendor/jspdf.plugin.autotable.min.js"></script>
   <script src="/script/pdf-export.js"></script>
 </body>
 </html>

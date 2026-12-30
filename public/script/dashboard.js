@@ -182,9 +182,34 @@
   }
 
   function closeEdit() {
+    $("pf-currentPassword").value = "";
+    $("pf-currentWrap").hidden = true;
     $("profileEditForm").hidden = true;
     $("profileDisplay").hidden = false;
     $("editProfileBtn").hidden = false;
+  }
+
+  async function changePassword(e) {
+    e.preventDefault();
+    const form = $("passwordForm"), now = $("cp-currentPassword").value, next = $("cp-newPassword").value;
+    O.clearFieldErrors(form);
+    O.hideAlert("passwordAlert");
+    if (!now) return O.setFieldError("cp-currentPassword", "Enter your current password.");
+    if (next.length < 8) return O.setFieldError("cp-newPassword", "Use at least 8 characters.");
+    if (next !== $("cp-again").value) return O.setFieldError("cp-again", "The passwords don't match.");
+    const btn = $("changePasswordBtn");
+    O.setBusy(btn, true, "Saving…");
+    try {
+      const r = await O.api("/api/me/password", { method: "POST", body: { currentPassword: now, newPassword: next } });
+      form.reset();
+      O.showAlert("passwordAlert", r.message, "success");
+    } catch (err) {
+      if (handleAuthError(err)) return;
+      if (err.field && $(`cp-${err.field}`)) O.setFieldError(`cp-${err.field}`, err.message);
+      else O.showAlert("passwordAlert", err.message, "error");
+    } finally {
+      O.setBusy(btn, false);
+    }
   }
 
   async function saveProfile(e) {
@@ -219,6 +244,13 @@
       return;
     }
 
+    // Password reset codes go to this address, so changing it needs the password
+    if ("email" in changes) {
+      $("pf-currentWrap").hidden = false;
+      changes.currentPassword = $("pf-currentPassword").value;
+      if (!changes.currentPassword) { O.setFieldError("pf-currentPassword", "Enter your current password to change your email."); $("pf-currentPassword").focus(); return; }
+    }
+
     const btn = $("saveProfileBtn");
     O.setBusy(btn, true, "Saving…");
     try {
@@ -229,7 +261,8 @@
       setTimeout(() => O.hideAlert("pageAlert"), 4000);
     } catch (err) {
       if (handleAuthError(err)) return;
-      if (err.field && $(`pf-${err.field}`)) O.setFieldError(`pf-${err.field}`, err.message);
+      if (err.field === "email" && err.status === 403) O.setFieldError("pf-currentPassword", err.message);
+      else if (err.field && $(`pf-${err.field}`)) O.setFieldError(`pf-${err.field}`, err.message);
       else O.showAlert("profileAlert", err.message, "error");
     } finally {
       O.setBusy(btn, false);
@@ -443,6 +476,7 @@
     $("editProfileBtn").addEventListener("click", openEdit);
     $("cancelEditBtn").addEventListener("click", closeEdit);
     $("profileEditForm").addEventListener("submit", saveProfile);
+    $("passwordForm").addEventListener("submit", changePassword);
     $("pf-quarters").addEventListener("change", (e) => wardsForQuarter(e.target.value));
 
     $("receiptFilter").addEventListener("submit", applyFilter);

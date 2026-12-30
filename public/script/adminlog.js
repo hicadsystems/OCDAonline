@@ -27,14 +27,8 @@ document.addEventListener("DOMContentLoaded", () => {
     const btn = form.querySelector("button[type=submit]");
     O.setBusy(btn, true, "Signing in…");
     try {
-      const result = await O.api("/admin/login", { method: "POST", body: { email, password } });
-      localStorage.setItem("adminToken", result.token);
-      if (result.admin) {
-        localStorage.setItem("adminId", result.admin.id ?? result.admin.Id ?? "");
-        localStorage.setItem("adminRole", result.admin.role || "");
-        localStorage.setItem("adminName", result.admin.fullname || "");
-      }
-      location.href = result.admin && result.admin.role === "VIEWADMIN" ? "/viewadmin-dashboard.html" : "/admin-dashboard.html";
+      const { next } = await O.api("/admin/login", { method: "POST", body: { email, password } });
+      location.href = next;
     } catch (err) {
       O.setBusy(btn, false);
       O.showAlert("adminAlert", err.message || "Sign in failed.", "error");

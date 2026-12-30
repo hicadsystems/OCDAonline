@@ -612,3 +612,11 @@ a.notice-card:hover { transform: translateY(-4px); box-shadow: var(--shadow-hove
 @media (prefers-reduced-motion: reduce) {
   .reveal, .reveal.reveal-left, .reveal.reveal-right { opacity: 1; transform: none; transition: none; }
 }
+
+/* ---------- Two-step sign-in ---------- */
+.code-step p { margin-bottom: var(--space-3); }
+.code-qr { display: block; margin: 0 auto var(--space-3); background: #fff; border-radius: 8px; }
+.code-list { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: var(--space-3) 0; font-size: .85rem; }
+.code-kept { display: flex; align-items: center; gap: 8px; margin-top: var(--space-3); }
+.code-kept input { width: auto; min-height: 0; }
+.link-btn { background: none; border: 0; padding: 0; font: inherit; color: inherit; text-decoration: underline; cursor: pointer; }

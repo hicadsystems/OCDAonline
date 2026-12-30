@@ -1,38 +1,6 @@
 // API calls go to the same origin the page was served from (works on www and non-www).
 const BASE_URL = "";
 
-// Attach the admin token to every /admin/ request, and send the user back to sign in
-// when the token has expired, instead of failing silently.
-(function attachAdminAuth() {
-  const nativeFetch = window.fetch.bind(window);
-  const isAdminApi = (url) => {
-    try {
-      const u = new URL(url, location.origin);
-      return u.origin === location.origin && u.pathname.startsWith("/admin/");
-    } catch (_) {
-      return false;
-    }
-  };
-  window.fetch = async (input, init = {}) => {
-    const url = typeof input === "string" ? input : input.url;
-    if (isAdminApi(url)) {
-      const token = localStorage.getItem("adminToken");
-      const headers = new Headers(init.headers || (typeof input === "string" ? undefined : input.headers));
-      const current = headers.get("Authorization");
-      if (token && (!current || /^(Bearer )?(null|undefined)?$/.test(current))) {
-        headers.set("Authorization", `Bearer ${token}`);
-      }
-      init = { ...init, headers };
-    }
-    const res = await nativeFetch(input, init);
-    if (res.status === 401 && isAdminApi(url) && !/\/admin\/login/.test(url)) {
-      ["adminToken", "adminRole", "adminId", "adminName"].forEach((k) => localStorage.removeItem(k));
-      location.href = "/adminlog.html?expired=1";
-    }
-    return res;
-  };
-})();
-
 // ===== REUSABLE MODAL (replaces all alert/confirm) =====
 let _modalResolve = null;
 
@@ -114,10 +82,10 @@ document.addEventListener("DOMContentLoaded", function () {
   if (role !== "superadmin") {
     const adminTab = document.getElementById("adminTabBtn");
     if (adminTab) adminTab.style.display = "none";
+    document.getElementById("auditTabBtn")?.style.setProperty("display", "none");
   }
 });
 
-const token = `Bearer ${localStorage.getItem("adminToken")}`;
 
 document.addEventListener("DOMContentLoaded", () => {
   const form = document.getElementById("memberEditForm");
@@ -351,35 +319,14 @@ window.addEventListener("DOMContentLoaded", () => {
   }
 });
 
-function verifyToken(req, res, next) {
-  const token = req.headers["authorization"];
-  if (!token) return res.status(401).json({ message: "Missing token" });
-
-  try {
-    // For example with JWT
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    req.admin = decoded;
-    next();
-  } catch (err) {
-    return res.status(401).json({ message: "Invalid or expired token" });
-  }
-}
-
 let allMembers = [];
 let currentPage = 1;
 const rowsPerPage = 10;
 
 async function loadAdmins() {
-  const token = localStorage.getItem("adminToken");
-  if (!token)
-    return (document.getElementById("adminTable").innerText =
-      "Unauthorized – No token found.");
 
   try {
     const res = await fetch(`${BASE_URL}/admin/list`, {
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     });
 
     const admins = await res.json();
@@ -411,50 +358,52 @@ async function loadAdmins() {
               .map(
                 (admin, index) => `
               <tr class="text-xs sm:text-sm">
-                <td class="p-2 border">${index + 1}</td>
-                <td class="p-2 border break-words">${admin.fullname}</td>
-                <td class="p-2 border email-wrap">${admin.email}</td>
-                <td class="p-2 border">${admin.role}</td>
+                <td class="p-2 border">${esc(index + 1)}</td>
+                <td class="p-2 border break-words">${esc(admin.fullname)}</td>
+                <td class="p-2 border email-wrap">${esc(admin.email)}</td>
+                <td class="p-2 border">${esc(admin.role)}</td>
                 <td class="p-2 border">${admin.active == 1 || admin.active === "1" ? "Active" : "Inactive"}</td>
                 <td class="p-2 border">
                   <!-- Desktop Buttons -->
                   <div class="hidden md:flex gap-1 flex-wrap">
-                    <button onclick="toggleAdminStatus('${admin.Id}', ${admin.active})"
+                    <button data-act="toggleAdminStatus" data-args="${actArgs(String(admin.Id), Number(admin.active))}"
                       class="px-2 py-1 rounded ${admin.active ? "bg-yellow-500" : "bg-green-500"} text-white text-xs">
                       ${admin.active ? "Deactivate" : "Activate"}
                     </button>
                     <button class="px-2 py-1 bg-blue-600 text-white rounded text-xs edit-admin-btn"
-                      data-id="${admin.Id}"
-                      data-fullname="${admin.fullname}"
-                      data-email="${admin.email}"
-                      data-role="${admin.role}">
+                      data-id="${esc(admin.Id)}"
+                      data-fullname="${esc(admin.fullname)}"
+                      data-email="${esc(admin.email)}"
+                      data-role="${esc(admin.role)}">
                       Edit
                     </button>
-                    <button onclick="deleteAdmin('${admin.Id}')" class="px-2 py-1 bg-red-600 text-white rounded text-xs">
+                    ${admin.twoStep ? `<button data-act="resetAdmin2fa" data-args="${actArgs(String(admin.Id))}" class="px-2 py-1 bg-gray-600 text-white rounded text-xs">Reset 2FA</button>` : ""}
+                    <button data-act="deleteAdmin" data-args="${actArgs(String(admin.Id))}" class="px-2 py-1 bg-red-600 text-white rounded text-xs">
                       Delete
                     </button>
                   </div>
 
                   <!-- Mobile Menu -->
                   <div class="relative inline-block md:hidden">
-                    <button onclick="toggleMenu(this)" class="p-2 rounded-full hover:bg-gray-100 focus:outline-none">
+                    <button data-act="toggleMenu" data-args='["@this"]' class="p-2 rounded-full hover:bg-gray-100 focus:outline-none">
                       <svg class="w-5 h-5 text-gray-600" fill="currentColor" viewBox="0 0 20 20">
                         <path d="M6 10a2 2 0 114.001-.001A2 2 0 016 10zm4 0a2 2 0 114.001-.001A2 2 0 0110 10zm4 0a2 2 0 114.001-.001A2 2 0 0114 10z" />
                       </svg>
                     </button>
                     <div class="hidden absolute right-0 z-10 mt-2 w-36 bg-white border rounded-lg shadow-md">
-                      <button onclick="toggleAdminStatus('${admin.Id}', ${admin.active})"
+                      <button data-act="toggleAdminStatus" data-args="${actArgs(String(admin.Id), Number(admin.active))}"
                         class="w-full text-left px-4 py-2 text-sm ${admin.active ? "bg-yellow-500" : "bg-green-500"} hover:bg-gray-100">
                         ${admin.active ? "Deactivate" : "Activate"}
                       </button>
                       <button class="w-full text-left px-4 py-2 text-sm text-blue-700 hover:bg-gray-100 edit-admin-btn"
-                        data-id="${admin.Id}"
-                        data-fullname="${admin.fullname}"
-                        data-email="${admin.email}"
-                        data-role="${admin.role}">
+                        data-id="${esc(admin.Id)}"
+                        data-fullname="${esc(admin.fullname)}"
+                        data-email="${esc(admin.email)}"
+                        data-role="${esc(admin.role)}">
                         Edit
                       </button>
-                      <button onclick="deleteAdmin('${admin.Id}')" class="w-full text-left px-4 py-2 text-sm text-red-600 hover:bg-red-100">
+                      ${admin.twoStep ? `<button data-act="resetAdmin2fa" data-args="${actArgs(String(admin.Id))}" class="w-full text-left px-4 py-2 text-sm hover:bg-gray-100">Reset 2FA</button>` : ""}
+                      <button data-act="deleteAdmin" data-args="${actArgs(String(admin.Id))}" class="w-full text-left px-4 py-2 text-sm text-red-600 hover:bg-red-100">
                         Delete
                       </button>
                     </div>
@@ -515,15 +464,14 @@ document
   .addEventListener("submit", async function (e) {
     e.preventDefault();
     const submitBtn = e.target.querySelector("button[type=submit]");
-    const token = `Bearer ${localStorage.getItem("adminToken")}`;
     const id = document.getElementById("editAdminId").value;
     const fullname = document.getElementById("editAdminFullname").value;
     const email = document.getElementById("editAdminEmail").value;
     const role = document.getElementById("editAdminRole").value;
     const passwordInput = document.getElementById("editAdminPassword");
     const password = passwordInput ? passwordInput.value : "";
-    if (password && password.length < 8) {
-      showAlert("Use at least 8 characters for the new password.", "warning");
+    if (password && password.length < 10) {
+      showAlert("Use at least 10 characters for the new password.", "warning");
       return;
     }
 
@@ -537,7 +485,6 @@ document
         method: "PUT",
         headers: {
           "Content-Type": "application/json",
-          Authorization: token,
         },
         body: JSON.stringify(password ? { fullname, email, role, password } : { fullname, email, role }),
       });
@@ -564,14 +511,12 @@ document
 
 // Toggle admin status (activate/deactivate)
 async function toggleAdminStatus(adminId, isActive) {
-  const token = `Bearer ${localStorage.getItem("adminToken")}`;
   const action = isActive ? "deactivate" : "activate";
   if (!(await showConfirm(`Are you sure you want to ${action} this admin?`)))
     return;
   try {
     const res = await fetch(`${BASE_URL}/admin/${action}/${adminId}`, {
       method: "PATCH",
-      headers: { Authorization: token },
     });
     const result = await res.json();
     showAlert(
@@ -586,14 +531,25 @@ async function toggleAdminStatus(adminId, isActive) {
 }
 
 // Delete admin
+async function resetAdmin2fa(adminId) {
+  if (!(await showConfirm("Reset two-step sign-in for this admin? They'll be signed out and set it up again on a new phone.")))
+    return;
+  try {
+    const res = await fetch(`${BASE_URL}/admin/reset-2fa/${adminId}`, { method: "POST" });
+    const result = await res.json();
+    showAlert(result.message || "Reset failed");
+    if (res.ok) loadAdmins();
+  } catch (err) {
+    showAlert("Server error");
+  }
+}
+
 async function deleteAdmin(adminId) {
-  const token = `Bearer ${localStorage.getItem("adminToken")}`;
   if (!(await showConfirm("Are you sure you want to delete this admin?")))
     return;
   try {
     const res = await fetch(`${BASE_URL}/admin/delete/${adminId}`, {
       method: "DELETE",
-      headers: { Authorization: token },
     });
     const result = await res.json();
     showAlert(
@@ -634,7 +590,6 @@ function setupAdminTab() {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
-              Authorization: localStorage.getItem("adminToken") || "",
             },
             body: JSON.stringify(data),
           });
@@ -708,9 +663,6 @@ document.querySelectorAll(".tab-button").forEach((btn) => {
 // Fetch Data Sections
 function fetchTable(endpoint, targetId, renderFn) {
   fetch(endpoint, {
-    headers: {
-      Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-    },
   })
     .then(async (res) => {
       let data;
@@ -741,7 +693,7 @@ function fetchTable(endpoint, targetId, renderFn) {
       console.error(`Error loading ${endpoint}:`, err.message || err);
       const tableBody = document.getElementById(targetId);
       if (tableBody) {
-        tableBody.innerHTML = `<tr><td colspan="10" class="p-4 text-center text-red-500">${err.message}</td></tr>`;
+        tableBody.innerHTML = `<tr><td colspan="10" class="p-4 text-center text-red-500">${esc(err.message)}</td></tr>`;
       }
     });
 }
@@ -752,11 +704,11 @@ fetchTable(
   "summaryData",
   (row) => `
     <tr class="border-t">
-      <td class="p-2">${row.period}</td>
-      <td class="p-2">${formatAmount(row.openbalance)}</td>
-      <td class="p-2">${formatAmount(row.Debitbalance)}</td>
-      <td class="p-2">${formatAmount(row.Creditbalance)}</td>
-      <td class="p-2">${formatAmount(row.Netbalance)}</td>
+      <td class="p-2">${esc(row.period)}</td>
+      <td class="p-2">${esc(formatAmount(row.openbalance))}</td>
+      <td class="p-2">${esc(formatAmount(row.Debitbalance))}</td>
+      <td class="p-2">${esc(formatAmount(row.Creditbalance))}</td>
+      <td class="p-2">${esc(formatAmount(row.Netbalance))}</td>
     </tr>
   `,
 );
@@ -767,11 +719,11 @@ function loadMonthlySummary() {
     "summaryData",
     (row) => `
     <tr class="border-t">
-      <td class="p-2">${row.period}</td>
-      <td class="p-2">${formatAmount(row.openbalance)}</td>
-      <td class="p-2">${formatAmount(row.Debitbalance)}</td>
-      <td class="p-2">${formatAmount(row.Creditbalance)}</td>
-      <td class="p-2">${formatAmount(row.Netbalance)}</td>
+      <td class="p-2">${esc(row.period)}</td>
+      <td class="p-2">${esc(formatAmount(row.openbalance))}</td>
+      <td class="p-2">${esc(formatAmount(row.Debitbalance))}</td>
+      <td class="p-2">${esc(formatAmount(row.Creditbalance))}</td>
+      <td class="p-2">${esc(formatAmount(row.Netbalance))}</td>
     </tr>
   `,
   );
@@ -783,10 +735,10 @@ fetchTable(
   "expensesData",
   (row) => `
   <tr class="border-t">
-    <td class="p-2">${formatDate(row.docdate)}</td>
-    <td class="p-2">${row.project}</td>
-    <td class="p-2">${row.remarks}</td>
-    <td class="p-2">${formatAmount(row.amount)}</td>
+    <td class="p-2">${esc(formatDate(row.docdate))}</td>
+    <td class="p-2">${esc(row.project)}</td>
+    <td class="p-2">${esc(row.remarks)}</td>
+    <td class="p-2">${esc(formatAmount(row.amount))}</td>
   </tr>
 `,
 );
@@ -797,11 +749,11 @@ fetchTable(
   "stdData",
   (row) => `
     <tr class="border-t">
-      <td data-field="expscode" contenteditable="false" class="p-2">${row.expscode}</td>
-      <td data-field="expsdesc" contenteditable="false" class="p-2">${row.expsdesc}</td>
+      <td data-field="expscode" contenteditable="false" class="p-2">${esc(row.expscode)}</td>
+      <td data-field="expsdesc" contenteditable="false" class="p-2">${esc(row.expsdesc)}</td>
       <td class="p-2">
-        <button class="px-2 py-1 bg-yellow-500 text-white rounded text-xs" onclick="editStdExpense('${row.expscode}', this)">Edit</button>
-        <button class="px-2 py-1 bg-red-600 text-white rounded text-xs" onclick="deleteStdExpense('${row.expscode}')">Delete</button>
+        <button class="px-2 py-1 bg-yellow-500 text-white rounded text-xs" data-act="editStdExpense" data-args="${actArgs(String(row.expscode), "@this")}">Edit</button>
+        <button class="px-2 py-1 bg-red-600 text-white rounded text-xs" data-act="deleteStdExpense" data-args="${actArgs(String(row.expscode))}">Delete</button>
       </td>
     </tr>
   `,
@@ -875,11 +827,11 @@ async function deleteStdExpense(code) {
 function stdExpenseRowRender(row) {
   return `
     <tr class="border-t">
-      <td data-field="expscode" contenteditable="false" class="p-2">${row.expscode}</td>
-      <td data-field="expsdesc" contenteditable="false" class="p-2">${row.expsdesc}</td>
+      <td data-field="expscode" contenteditable="false" class="p-2">${esc(row.expscode)}</td>
+      <td data-field="expsdesc" contenteditable="false" class="p-2">${esc(row.expsdesc)}</td>
       <td class="p-2">
-        <button class="px-2 py-1 bg-yellow-500 text-white rounded text-xs" onclick="editStdExpense('${row.expscode}', this)">Edit</button>
-        <button class="px-2 py-1 bg-red-600 text-white rounded text-xs" onclick="deleteStdExpense('${row.expscode}')">Delete</button>
+        <button class="px-2 py-1 bg-yellow-500 text-white rounded text-xs" data-act="editStdExpense" data-args="${actArgs(String(row.expscode), "@this")}">Edit</button>
+        <button class="px-2 py-1 bg-red-600 text-white rounded text-xs" data-act="deleteStdExpense" data-args="${actArgs(String(row.expscode))}">Delete</button>
       </td>
     </tr>
   `;
@@ -902,7 +854,6 @@ document
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
         },
         body: JSON.stringify({ incomecode: code, incomedesc: desc }),
       });
@@ -962,20 +913,14 @@ async function deleteIncomeClass(code) {
 function incomeClassRowRender(row) {
   return `
     <tr class="border-t">
-      <td data-field="incomecode" contenteditable="false" class="p-2">${row.incomecode}</td>
-      <td data-field="incomedesc" contenteditable="false" class="p-2">${row.incomedesc}</td>
+      <td data-field="incomecode" contenteditable="false" class="p-2">${esc(row.incomecode)}</td>
+      <td data-field="incomedesc" contenteditable="false" class="p-2">${esc(row.incomedesc)}</td>
       <td class="p-2">
-        <button class="px-2 py-1 bg-yellow-500 text-white rounded text-xs" onclick="editIncomeClass('${row.incomecode}', this)">Edit</button>
-        <button class="px-2 py-1 bg-red-600 text-white rounded text-xs" onclick="deleteIncomeClass('${row.incomecode}')">Delete</button>
+        <button class="px-2 py-1 bg-yellow-500 text-white rounded text-xs" data-act="editIncomeClass" data-args="${actArgs(String(row.incomecode), "@this")}">Edit</button>
+        <button class="px-2 py-1 bg-red-600 text-white rounded text-xs" data-act="deleteIncomeClass" data-args="${actArgs(String(row.incomecode))}">Delete</button>
       </td>
     </tr>
   `;
-}
-
-// Logout
-function adminLogout() {
-  ["adminToken", "adminRole", "adminId", "adminName"].forEach((k) => localStorage.removeItem(k));
-  window.location.href = "/adminlog.html";
 }
 
 // Init
@@ -1033,7 +978,6 @@ document
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
         },
         body: JSON.stringify(data),
       });
@@ -1115,17 +1059,17 @@ function displayMembers(data) {
     .map(
       (m) => `
     <tr class="border-t">
-      <td class="p-3">${m.PhoneNumber}</td>
-      <td class="p-3">${m.Title || ""} ${m.Surname}</td>
-      <td class="p-3">${m.othernames}</td>
-      <td class="p-3">${m.Title}</td>
-      <td class="p-3">${m.Sex}</td>
-      <td class="p-3">${m.Quarters}</td>
-      <td class="p-3">${m.Ward}</td>
+      <td class="p-3">${esc(m.PhoneNumber)}</td>
+      <td class="p-3">${esc(m.Title || "")} ${esc(m.Surname)}</td>
+      <td class="p-3">${esc(m.othernames)}</td>
+      <td class="p-3">${esc(m.Title)}</td>
+      <td class="p-3">${esc(m.Sex)}</td>
+      <td class="p-3">${esc(m.Quarters)}</td>
+      <td class="p-3">${esc(m.Ward)}</td>
       <td class="p-3 flex flex-col gap-2">
-        <button onclick="viewMember('${m.PhoneNumber}')" class="bg-blue-500 text-white px-2 py-1 rounded text-xs">View</button>
-        <button onclick="editMember('${m.PhoneNumber}')" class="bg-yellow-500 text-white px-2 py-1 rounded text-xs">Edit</button>
-        <button onclick="deleteMember('${m.PhoneNumber}')" class="bg-red-600 text-white px-2 py-1 rounded text-xs">Delete</button>
+        <button data-act="viewMember" data-args="${actArgs(String(m.PhoneNumber))}" class="bg-blue-500 text-white px-2 py-1 rounded text-xs">View</button>
+        <button data-act="editMember" data-args="${actArgs(String(m.PhoneNumber))}" class="bg-yellow-500 text-white px-2 py-1 rounded text-xs">Edit</button>
+        <button data-act="deleteMember" data-args="${actArgs(String(m.PhoneNumber))}" class="bg-red-600 text-white px-2 py-1 rounded text-xs">Delete</button>
       </td>
     </tr>
   `,
@@ -1142,7 +1086,7 @@ function renderPagination(total) {
   for (let i = 1; i <= pages; i++) {
     pagination.innerHTML += `
       <button class="px-3 py-1 border rounded ${i === currentPage ? "bg-blue-500 text-white" : ""}"
-      onclick="goToPage(${i})">${i}</button>`;
+      data-act="goToPage" data-args="${actArgs(Number(i))}">${esc(i)}</button>`;
   }
 }
 
@@ -1168,9 +1112,7 @@ document.getElementById("memberSearch").addEventListener("input", (e) => {
 
 async function loadMembers() {
   try {
-    const token = `Bearer ${localStorage.getItem("adminToken")}`;
     const res = await fetch("/admin/members", {
-      headers: { Authorization: token },
     });
 
     allMembers = await res.json();
@@ -1183,15 +1125,15 @@ async function loadMembers() {
         .map(
           (member) => `
         <tr>
-          <td>${member.PhoneNumber || ""}</td>
-          <td>${member.Surname || ""}</td>
-          <td>${member.othernames || ""}</td>
-          <td>${member.Sex || ""}</td>
-          <td>${member.DOB ? new Date(member.DOB).toLocaleDateString() : ""}</td>
-          <td>${member.Quarters || ""}</td>
-          <td>${member.Ward || ""}</td>
-          <td>${member.Town || ""}</td>
-          <td>${member.State || ""}</td>
+          <td>${esc(member.PhoneNumber || "")}</td>
+          <td>${esc(member.Surname || "")}</td>
+          <td>${esc(member.othernames || "")}</td>
+          <td>${esc(member.Sex || "")}</td>
+          <td>${esc(member.DOB ? new Date(member.DOB).toLocaleDateString() : "")}</td>
+          <td>${esc(member.Quarters || "")}</td>
+          <td>${esc(member.Ward || "")}</td>
+          <td>${esc(member.Town || "")}</td>
+          <td>${esc(member.State || "")}</td>
         </tr>
       `,
         )
@@ -1211,16 +1153,12 @@ window.addEventListener("DOMContentLoaded", () => {
 
 // Fetch and render Members Summary Table (Quarters x Wards)
 async function loadMembersSummaryTable(targetBoxId = "summaryTableBox") {
-  const token = localStorage.getItem("adminToken");
   const box = document.getElementById(targetBoxId);
-  if (!token || !box) return;
+  if (!box) return;
   box.innerHTML = '<div class="text-gray-500">Loading summary...</div>';
 
   try {
     const res = await fetch(`${BASE_URL}/admin/members-summary`, {
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     });
     if (!res.ok) throw new Error("Failed to fetch summary");
     const { wards, quarters, data, wardTotals, quarterTotals, grandTotal } =
@@ -1259,8 +1197,8 @@ async function loadMembersSummaryTable(targetBoxId = "summaryTableBox") {
                 </svg>
               </div>
               <div>
-                <h3 class="text-lg font-bold text-blue-900">${ward}</h3>
-                <p class="text-sm text-blue-600"> <span class="font-bold">${wardTotals[ward]}</span></p>
+                <h3 class="text-lg font-bold text-blue-900">${esc(ward)}</h3>
+                <p class="text-sm text-blue-600"> <span class="font-bold">${esc(wardTotals[ward])}</span></p>
               </div>
             </div>
           </div>`;
@@ -1292,7 +1230,7 @@ async function loadMembersSummaryTable(targetBoxId = "summaryTableBox") {
     });
     html += '</div>';*/
 
-    html += `<div class="mt-10 text-right font-extrabold text-3xl text-gray-700 animate-pulse">Grand Total: ${grandTotal ?? 0}</div>`;
+    html += `<div class="mt-10 text-right font-extrabold text-3xl text-gray-700 animate-pulse">Grand Total: ${esc(grandTotal ?? 0)}</div>`;
     box.innerHTML = html;
   } catch (err) {
     box.innerHTML = `<div class="text-red-500">Error loading summary table</div>`;
@@ -1375,9 +1313,6 @@ async function viewMember(phone) {
 
   try {
     const res = await fetch(`/admin/member/${phone}`, {
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     });
 
     if (!res.ok) throw new Error("Failed to fetch member");
@@ -1435,9 +1370,6 @@ async function editMember(phone) {
 
   try {
     const res = await fetch(`/admin/member/${phone}`, {
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     });
 
     if (!res.ok) throw new Error("Failed to fetch member");
@@ -1519,7 +1451,6 @@ async function saveMemberChanges() {
   if (changedData.PhoneNumber && changedData.PhoneNumber !== originalPhone) {
     try {
       const checkRes = await fetch(`/admin/member/${changedData.PhoneNumber}`, {
-        headers: { Authorization: localStorage.getItem("adminToken") },
       });
       if (checkRes.ok) {
         showAlert(
@@ -1538,7 +1469,6 @@ async function saveMemberChanges() {
       method: "PUT",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
       },
       body: JSON.stringify(changedData),
     });
@@ -1576,11 +1506,9 @@ async function savePhoneNumber(e) {
     return showAlert("New phone number must be different.");
   }
 
-  const token = `Bearer ${localStorage.getItem("adminToken")}`;
 
   // Check if old phone exists
   const oldExists = await fetch(`/admin/member/${oldPhone}`, {
-    headers: { Authorization: token },
   });
 
   if (!oldExists.ok) {
@@ -1589,7 +1517,6 @@ async function savePhoneNumber(e) {
 
   // Check if new phone already exists
   const newExists = await fetch(`/admin/member/${newPhone}`, {
-    headers: { Authorization: token },
   });
 
   if (newExists.ok) {
@@ -1602,7 +1529,6 @@ async function savePhoneNumber(e) {
       method: "PUT",
       headers: {
         "Content-Type": "application/json",
-        Authorization: token,
       },
       body: JSON.stringify({ oldPhone, newPhone }),
     });
@@ -1640,7 +1566,6 @@ async function mergePhoneNumber(e) {
       method: "PUT",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
       },
       body: JSON.stringify({ firstPhone, secondPhone }),
     });
@@ -1663,9 +1588,6 @@ async function deleteMember(phone) {
   try {
     const res = await fetch(`/admin/member/${phone}`, {
       method: "DELETE",
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     });
     const result = await res.json();
     if (res.ok) {
@@ -1684,16 +1606,13 @@ async function deleteMember(phone) {
 async function loadPhoneNumbers() {
   try {
     const res = await fetch("/admin/members", {
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     });
     const members = await res.json();
     const datalist = document.getElementById("phonenoList");
     datalist.innerHTML = members
       .map(
         (m) =>
-          `<option value="${m.PhoneNumber}">${m.Surname} ${m.othernames}</option>`,
+          `<option value="${esc(m.PhoneNumber)}">${esc(m.Surname)} ${esc(m.othernames)}</option>`,
       )
       .join("");
   } catch (err) {
@@ -1711,9 +1630,6 @@ document.addEventListener("DOMContentLoaded", function () {
   if (remarkDropdown) {
     fetch("/admin/incomeclass", {
       method: "GET",
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     })
       .then((res) => res.json())
       .then((data) => {
@@ -1768,7 +1684,6 @@ document.getElementById("ledgerForm")?.addEventListener("submit", async (e) => {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
       },
       body: JSON.stringify(data),
     });
@@ -1829,9 +1744,6 @@ async function loadMemberLedger() {
     const res = await fetch(
       `/admin/member-recordledger?from=${firstDay}&to=${lastDay}`,
       {
-        headers: {
-          Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-        },
       },
     );
 
@@ -1841,16 +1753,16 @@ async function loadMemberLedger() {
     body.innerHTML = data
       .map(
         (row) => `
-      <tr class="border-t" id="ledger-row-${row.id}">
-        <td class="p-2">${row.phoneno}</td>
-        <td class="p-2 ledger-transdate">${row.transdate ? row.transdate.substring(0, 10) : ""}</td>
-        <td class="p-2 ledger-amount">${formatAmount(row.amount)}</td>
-        <td class="p-2 ledger-remark">${row.remark}</td>
-        <td class="p-2">${formatDate(row.paydate || "—")}</td>
+      <tr class="border-t" id="ledger-row-${esc(row.id)}">
+        <td class="p-2">${esc(row.phoneno)}</td>
+        <td class="p-2 ledger-transdate">${esc(row.transdate ? row.transdate.substring(0, 10) : "")}</td>
+        <td class="p-2 ledger-amount">${esc(formatAmount(row.amount))}</td>
+        <td class="p-2 ledger-remark">${esc(row.remark)}</td>
+        <td class="p-2">${esc(formatDate(row.paydate || "—"))}</td>
         <td class="p-2 flex gap-1">
-          <button onclick="editLedgerEntry(${row.id}, '${row.transdate ? row.transdate.substring(0, 10) : ""}', ${row.amount}, '${(row.remark || "").replace(/'/g, "\\'")}', '${row.phoneno}')"
+          <button data-act="editLedgerEntry" data-args="${actArgs(Number(row.id), String(row.transdate ? row.transdate.substring(0, 10) : ""), Number(row.amount), String((row.remark || "")), String(row.phoneno))}"
             class="px-2 py-1 bg-yellow-500 text-white rounded text-xs">Edit</button>
-          <button onclick="deleteLedgerEntry(${row.id})"
+          <button data-act="deleteLedgerEntry" data-args="${actArgs(Number(row.id))}"
             class="px-2 py-1 bg-red-600 text-white rounded text-xs">Delete</button>
         </td>
       </tr>
@@ -1874,23 +1786,23 @@ function editLedgerEntry(id, transdate, amount, remark, phoneno) {
   modal.innerHTML = `
     <div class="bg-white rounded-lg p-6 w-full max-w-md shadow-xl">
       <h3 class="text-lg font-bold mb-4">Edit Ledger Entry</h3>
-      <p class="text-sm text-gray-500 mb-3">Phone: ${phoneno}</p>
+      <p class="text-sm text-gray-500 mb-3">Phone: ${esc(phoneno)}</p>
       <div class="mb-3">
         <label class="block text-sm font-medium mb-1">Transaction Date</label>
-        <input type="date" id="editLedgerDate" value="${transdate}" class="border rounded w-full px-3 py-2 text-sm" />
+        <input type="date" id="editLedgerDate" value="${esc(transdate)}" class="border rounded w-full px-3 py-2 text-sm" />
       </div>
       <div class="mb-3">
         <label class="block text-sm font-medium mb-1">Amount</label>
-        <input type="number" step="0.01" id="editLedgerAmount" value="${amount}" class="border rounded w-full px-3 py-2 text-sm" />
+        <input type="number" step="0.01" id="editLedgerAmount" value="${esc(amount)}" class="border rounded w-full px-3 py-2 text-sm" />
       </div>
       <div class="mb-4">
         <label class="block text-sm font-medium mb-1">Remark</label>
-        <input type="text" id="editLedgerRemark" value="${remark}" class="border rounded w-full px-3 py-2 text-sm" />
+        <input type="text" id="editLedgerRemark" value="${esc(remark)}" class="border rounded w-full px-3 py-2 text-sm" />
       </div>
       <div class="flex gap-2 justify-end">
-        <button onclick="document.getElementById('ledgerEditModal').remove()"
+        <button data-act="removeEl" data-args='["ledgerEditModal"]'
           class="px-4 py-2 bg-gray-300 rounded text-sm">Cancel</button>
-        <button id="saveLedgerEditBtn" onclick="saveLedgerEdit(${id})"
+        <button id="saveLedgerEditBtn" data-act="saveLedgerEdit" data-args="${actArgs(Number(id))}"
           class="px-4 py-2 bg-blue-600 text-white rounded text-sm">Save Changes</button>
       </div>
     </div>
@@ -1917,7 +1829,6 @@ async function saveLedgerEdit(id) {
       method: "PUT",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
       },
       body: JSON.stringify({ transdate, amount, remark }),
     });
@@ -1951,9 +1862,6 @@ async function deleteLedgerEntry(id) {
   try {
     const res = await fetch(`/admin/ledger-entry/${id}`, {
       method: "DELETE",
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     });
     const result = await res.json();
     if (res.ok) {
@@ -1980,9 +1888,6 @@ async function loadAllMemberLedger() {
     }
 
     const res = await fetch(url, {
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     });
 
     const data = await res.json();
@@ -2005,11 +1910,11 @@ async function loadAllMemberLedger() {
       .map(
         (row) => `
       <tr class="border-t hover:bg-gray-50">
-        <td class="p-3">${row.phoneno}</td>
-        <td class="p-3">${formatDate(row.transdate)}</td>
-        <td class="p-3">${formatAmount(row.amount)}</td>
-        <td class="p-3">${row.remark || "—"}</td>
-        <td class="p-3">${row.paydate ? formatDate(row.paydate) : "—"}</td>
+        <td class="p-3">${esc(row.phoneno)}</td>
+        <td class="p-3">${esc(formatDate(row.transdate))}</td>
+        <td class="p-3">${esc(formatAmount(row.amount))}</td>
+        <td class="p-3">${esc(row.remark || "—")}</td>
+        <td class="p-3">${esc(row.paydate ? formatDate(row.paydate) : "—")}</td>
       </tr>
     `,
       )
@@ -2086,7 +1991,6 @@ document.getElementById("ocdaForm")?.addEventListener("submit", async (e) => {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
       },
       body: JSON.stringify(data),
     });
@@ -2116,15 +2020,9 @@ window.addEventListener("DOMContentLoaded", () => {
 
 async function loadProjectDropdown() {
   try {
-    if (!token) {
-      throw new Error("Token not found in localStorage.");
-    }
 
     const res = await fetch("/admin/stdxpenses", {
       method: "GET",
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     });
 
     if (!res.ok) {
@@ -2136,7 +2034,7 @@ async function loadProjectDropdown() {
     dropdown.innerHTML = project
       .map(
         (p) =>
-          `<option value="${p.expscode}">${p.expsdesc} (${p.expscode})</option>`,
+          `<option value="${esc(p.expscode)}">${esc(p.expsdesc)} (${esc(p.expscode)})</option>`,
       )
       .join("");
   } catch (err) {
@@ -2148,9 +2046,6 @@ async function loadProjectDropdown() {
 async function loadOCDAExpenses() {
   try {
     const res = await fetch("/admin/ocdaexpenses", {
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     });
     const data = await res.json();
     const body = document.getElementById("ocdaTableBody");
@@ -2158,11 +2053,11 @@ async function loadOCDAExpenses() {
       .map(
         (row) => `
       <tr class="border-t">
-        <td class="p-2">${row.docdate?.split("T")[0]}</td>
-        <td class="p-2">${row.voucher}</td>
-        <td class="p-2">${row.project}</td>
-        <td class="p-2">${row.remarks}</td>
-        <td class="p-2">₦${parseFloat(row.amount).toLocaleString("en-NG", { minimumFractionDigits: 2 })}</td>
+        <td class="p-2">${esc(row.docdate?.split("T")[0])}</td>
+        <td class="p-2">${esc(row.voucher)}</td>
+        <td class="p-2">${esc(row.project)}</td>
+        <td class="p-2">${esc(row.remarks)}</td>
+        <td class="p-2">₦${esc(parseFloat(row.amount).toLocaleString("en-NG", { minimumFractionDigits: 2 }))}</td>
       </tr>
     `,
       )
@@ -2200,7 +2095,6 @@ document
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
         },
         body: JSON.stringify(data),
       });
@@ -2231,9 +2125,6 @@ document
 async function loadEnquiryDropdowns() {
   try {
     const res = await fetch("/admin/enquiry/options", {
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     });
     const result = await res.json();
 
@@ -2243,15 +2134,15 @@ async function loadEnquiryDropdowns() {
     const quarterSelect = document.getElementById("enquiry-quarter");
 
     result.members.forEach((m) => {
-      memberSelect.innerHTML += `<option value="${m.PhoneNumber}">${m.fullname} (${m.PhoneNumber})</option>`;
+      memberSelect.innerHTML += `<option value="${esc(m.PhoneNumber)}">${esc(m.fullname)} (${esc(m.PhoneNumber)})</option>`;
     });
 
     result.wards.forEach((w) => {
-      wardSelect.innerHTML += `<option value="${w}">${w}</option>`;
+      wardSelect.innerHTML += `<option value="${esc(w)}">${esc(w)}</option>`;
     });
 
     result.quarters.forEach((q) => {
-      quarterSelect.innerHTML += `<option value="${q}">${q}</option>`;
+      quarterSelect.innerHTML += `<option value="${esc(q)}">${esc(q)}</option>`;
     });
   } catch (err) {
     console.error("Failed to load enquiry dropdowns", err);
@@ -2307,9 +2198,6 @@ document
 
     try {
       const res = await fetch(`/admin/enquiry?${params.toString()}`, {
-        headers: {
-          Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-        },
       });
       const result = await res.json();
 
@@ -2349,9 +2237,9 @@ function renderEnquiryResults(data, type, mode) {
           .map(
             (row) => `
           <tr>
-            <td class="border border-gray-400 px-4 py-2 text-center">${row.PhoneNumber || row.phoneno || ""}</td>
-            <td class="border border-gray-400 px-4 py-2 text-center">${row.fullname || ""}</td>
-            <td class="border border-gray-400 px-4 py-2 text-center">${row.total}</td>
+            <td class="border border-gray-400 px-4 py-2 text-center">${esc(row.PhoneNumber || row.phoneno || "")}</td>
+            <td class="border border-gray-400 px-4 py-2 text-center">${esc(row.fullname || "")}</td>
+            <td class="border border-gray-400 px-4 py-2 text-center">${esc(row.total)}</td>
           </tr>
         `,
           )
@@ -2373,8 +2261,8 @@ function renderEnquiryResults(data, type, mode) {
           .map(
             (row) => `
           <tr>
-            <td class="border border-gray-400 px-4 py-2 text-center">${row.Ward || ""}</td>
-            <td class="border border-gray-400 px-4 py-2 text-center">${row.total}</td>
+            <td class="border border-gray-400 px-4 py-2 text-center">${esc(row.Ward || "")}</td>
+            <td class="border border-gray-400 px-4 py-2 text-center">${esc(row.total)}</td>
           </tr>
         `,
           )
@@ -2396,8 +2284,8 @@ function renderEnquiryResults(data, type, mode) {
           .map(
             (row) => `
           <tr>
-            <td class="border border-gray-400 px-4 py-2 text-center">${row.Quarters || row.Quarter || ""}</td>
-            <td class="border border-gray-400 px-4 py-2 text-center">${row.total}</td>
+            <td class="border border-gray-400 px-4 py-2 text-center">${esc(row.Quarters || row.Quarter || "")}</td>
+            <td class="border border-gray-400 px-4 py-2 text-center">${esc(row.total)}</td>
           </tr>
         `,
           )
@@ -2420,11 +2308,11 @@ function renderEnquiryResults(data, type, mode) {
         .map(
           ([phoneno, txs]) => `
       <div class="mb-8 border border-gray-300 rounded shadow-sm">
-        <div class="font-bold text-lg bg-gray-100 px-4 py-2 cursor-pointer toggle-header" data-target="member-${phoneno.replace(/[^a-zA-Z0-9]/g, "_")}">
-          ${phoneno} - ${txs[0]?.fullname || ""}
+        <div class="font-bold text-lg bg-gray-100 px-4 py-2 cursor-pointer toggle-header" data-target="member-${esc(phoneno.replace(/[^a-zA-Z0-9]/g, "_"))}">
+          ${esc(phoneno)} - ${esc(txs[0]?.fullname || "")}
         </div>
 
-        <div id="member-${phoneno.replace(/[^a-zA-Z0-9]/g, "_")}" class="toggle-table hidden">
+        <div id="member-${esc(phoneno.replace(/[^a-zA-Z0-9]/g, "_"))}" class="toggle-table hidden">
           <table class="w-full border border-gray-400 shadow-sm" style="border-collapse: collapse;">
             <thead>
               <tr>
@@ -2438,9 +2326,9 @@ function renderEnquiryResults(data, type, mode) {
                 .map(
                   (tx) => `
                 <tr>
-                  <td class="border border-gray-400 px-4 py-2 text-center">${tx.transdate}</td>
-                  <td class="border border-gray-400 px-4 py-2 text-center">${tx.amount}</td>
-                  <td class="border border-gray-400 px-4 py-2 text-center">${tx.remark}</td>
+                  <td class="border border-gray-400 px-4 py-2 text-center">${esc(tx.transdate)}</td>
+                  <td class="border border-gray-400 px-4 py-2 text-center">${esc(tx.amount)}</td>
+                  <td class="border border-gray-400 px-4 py-2 text-center">${esc(tx.remark)}</td>
                 </tr>
               `,
                 )
@@ -2477,11 +2365,11 @@ function renderEnquiryResults(data, type, mode) {
           return `
     <div class="mb-8 border border-gray-300 rounded shadow">
       <div class="font-bold text-blue-600 text-lg bg-gray-50 px-4 py-2 cursor-pointer toggle-header"
-          data-target="${uniqueId}">
-        Ward: ${w.ward}
+          data-target="${esc(uniqueId)}">
+        Ward: ${esc(w.ward)}
       </div>
 
-      <div id="${uniqueId}" class="toggle-tables hidden">
+      <div id="${esc(uniqueId)}" class="toggle-tables hidden">
         <table class="w-full border border-gray-400" style="border-collapse: collapse;">
           <thead>
             <tr>
@@ -2495,9 +2383,9 @@ function renderEnquiryResults(data, type, mode) {
               .map(
                 (m) => `
               <tr>
-                <td class="border px-4 py-2 text-center">${m.phoneno}</td>
-                <td class="border px-4 py-2 text-center">${m.fullname}</td>
-                <td class="border px-4 py-2 text-center">${m.totalAmount}</td>
+                <td class="border px-4 py-2 text-center">${esc(m.phoneno)}</td>
+                <td class="border px-4 py-2 text-center">${esc(m.fullname)}</td>
+                <td class="border px-4 py-2 text-center">${esc(m.totalAmount)}</td>
               </tr>
             `,
               )
@@ -2558,11 +2446,11 @@ function renderEnquiryResults(data, type, mode) {
 
           return `
     <div class="mb-10 border border-gray-300 rounded shadow">
-      <div class="text-xl text-indigo-700 font-bold px-4 py-2 bg-gray-100 cursor-pointer toggle-header" data-target="${quarterUniqueId}">
-        Quarter: ${q.quarter}
+      <div class="text-xl text-indigo-700 font-bold px-4 py-2 bg-gray-100 cursor-pointer toggle-header" data-target="${esc(quarterUniqueId)}">
+        Quarter: ${esc(q.quarter)}
       </div>
 
-      <div id="${quarterUniqueId}" class="">
+      <div id="${esc(quarterUniqueId)}" class="">
         ${q.wards
           .map((w, wardIndex) => {
             const wardInQuarterUniqueId = `quarter-${quarterIndex}-ward-${wardIndex}-${w.ward.replace(/[^a-zA-Z0-9]/g, "_")}`;
@@ -2570,11 +2458,11 @@ function renderEnquiryResults(data, type, mode) {
             return `
           <div class="ml-4 mt-4 border border-gray-200 rounded">
             <div class="font-semibold text-lg text-blue-500 px-4 py-2 bg-gray-50 cursor-pointer toggle-header"
-                data-target="${wardInQuarterUniqueId}">
-              Ward: ${w.ward} (Total: ${w.wardTotalAmount.toFixed(2)})
+                data-target="${esc(wardInQuarterUniqueId)}">
+              Ward: ${esc(w.ward)} (Total: ${esc(w.wardTotalAmount.toFixed(2))})
             </div>
 
-            <div id="${wardInQuarterUniqueId}" class="toggle-table hidden">
+            <div id="${esc(wardInQuarterUniqueId)}" class="toggle-table hidden">
               <table class="w-full border border-gray-400" style="border-collapse: collapse;">
                 <thead>
                   <tr>
@@ -2588,9 +2476,9 @@ function renderEnquiryResults(data, type, mode) {
                     .map(
                       (m) => `
                     <tr>
-                      <td class="border px-4 py-2 text-center">${m.phoneno}</td>
-                      <td class="border px-4 py-2 text-center">${m.fullname}</td>
-                      <td class="border px-4 py-2 text-center">${m.totalAmount.toFixed(2)}</td>
+                      <td class="border px-4 py-2 text-center">${esc(m.phoneno)}</td>
+                      <td class="border px-4 py-2 text-center">${esc(m.fullname)}</td>
+                      <td class="border px-4 py-2 text-center">${esc(m.totalAmount.toFixed(2))}</td>
                     </tr>
                   `,
                     )
@@ -2674,11 +2562,11 @@ function renderEnquiryResults(data, type, mode) {
   const allRows = [...summary, ...detail];
   if (allRows.length > 0) {
     const headers = Object.keys(allRows[0]);
-    const headerRow = headers.map((h) => `<th>${h}</th>`).join("");
+    const headerRow = headers.map((h) => `<th>${esc(h)}</th>`).join("");
     const dataRows = allRows
       .map(
         (row) =>
-          `<tr>${headers.map((h) => `<td>${row[h] ?? ""}</td>`).join("")}</tr>`,
+          `<tr>${headers.map((h) => `<td>${esc(row[h] ?? "")}</td>`).join("")}</tr>`,
       )
       .join("");
 
@@ -2782,14 +2670,11 @@ async function loadFinalAccount() {
 
   try {
     const res = await fetch(`/admin/final-account?from=${from}&to=${to}`, {
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     });
     const data = await res.json();
 
     if (!res.ok) {
-      resultDiv.innerHTML = `<p class="text-red-500 p-4">${data.message}</p>`;
+      resultDiv.innerHTML = `<p class="text-red-500 p-4">${esc(data.message)}</p>`;
       return;
     }
 
@@ -2803,33 +2688,33 @@ async function loadFinalAccount() {
         <table class="w-full text-sm border-collapse">
           <tbody>
             <tr style="border-top:1px solid #ccc; border-bottom:1px solid #ccc">
-              <td class="py-3 font-semibold">OPENING BALANCE AS AT ${fmtDate(data.fromDate)}</td>
-              <td class="py-3 text-right font-mono">${fmt(data.openingBalance)}</td>
+              <td class="py-3 font-semibold">OPENING BALANCE AS AT ${esc(fmtDate(data.fromDate))}</td>
+              <td class="py-3 text-right font-mono">${esc(fmt(data.openingBalance))}</td>
             </tr>
-            <tr style="border-bottom:1px solid #ccc" class="cursor-pointer hover:bg-blue-50 transition-colors" title="Click to view income breakdown" onclick="loadFinalAccountDrilldown('income','${from}','${to}')">
+            <tr style="border-bottom:1px solid #ccc" class="cursor-pointer hover:bg-blue-50 transition-colors" title="Click to view income breakdown" data-act="loadFinalAccountDrilldown" data-args="${actArgs("income", String(from), String(to))}">
               <td class="py-3 font-semibold">TOTAL INCOME <span class="text-blue-500 text-xs ml-2">▼ click to expand</span></td>
-              <td class="py-3 text-right font-mono">${fmt(data.totalIncome)}</td>
+              <td class="py-3 text-right font-mono">${esc(fmt(data.totalIncome))}</td>
             </tr>
             <tr id="incomeBreakdownRow" class="hidden">
               <td colspan="2" class="pb-3 pt-1"><div id="incomeBreakdownContent" class="bg-blue-50 rounded p-3 text-xs"></div></td>
             </tr>
-            <tr style="border-bottom:1px solid #ccc" class="cursor-pointer hover:bg-orange-50 transition-colors" title="Click to view expenses breakdown" onclick="loadFinalAccountDrilldown('expenses','${from}','${to}')">
+            <tr style="border-bottom:1px solid #ccc" class="cursor-pointer hover:bg-orange-50 transition-colors" title="Click to view expenses breakdown" data-act="loadFinalAccountDrilldown" data-args="${actArgs("expenses", String(from), String(to))}">
               <td class="py-3 font-semibold">TOTAL EXPENSES <span class="text-orange-500 text-xs ml-2">▼ click to expand</span></td>
-              <td class="py-3 text-right font-mono">${fmt(data.totalExpenses)}</td>
+              <td class="py-3 text-right font-mono">${esc(fmt(data.totalExpenses))}</td>
             </tr>
             <tr id="expensesBreakdownRow" class="hidden">
               <td colspan="2" class="pb-3 pt-1"><div id="expensesBreakdownContent" class="bg-orange-50 rounded p-3 text-xs"></div></td>
             </tr>
             <tr style="border-top:2px solid black">
-              <td class="py-3 font-bold">CURRENT BALANCE AS AT ${fmtDate(data.toDate)}</td>
-              <td class="py-3 text-right font-mono font-bold">${fmt(data.currentBalance)}</td>
+              <td class="py-3 font-bold">CURRENT BALANCE AS AT ${esc(fmtDate(data.toDate))}</td>
+              <td class="py-3 text-right font-mono font-bold">${esc(fmt(data.currentBalance))}</td>
             </tr>
           </tbody>
         </table>
       </div>
       <div class="flex justify-center gap-3 mt-4">
-        <button onclick="printFinalAccount()" class="px-4 py-2 bg-blue-600 text-white rounded text-sm hover:bg-blue-700">Print</button>
-        <button onclick="clearFinalAccount()" class="px-4 py-2 bg-gray-300 text-gray-700 rounded text-sm hover:bg-gray-400">Clear</button>
+        <button data-act="printFinalAccount" class="px-4 py-2 bg-blue-600 text-white rounded text-sm hover:bg-blue-700">Print</button>
+        <button data-act="clearFinalAccount" class="px-4 py-2 bg-gray-300 text-gray-700 rounded text-sm hover:bg-gray-400">Clear</button>
       </div>
     `;
   } catch (err) {
@@ -2882,9 +2767,6 @@ async function loadFinalAccountDrilldown(type, from, to) {
       const res = await fetch(
         `/admin/ocda-income-analysis?start=${from}&end=${to}&mode=summary`,
         {
-          headers: {
-            Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-          },
         },
       );
       const data = await res.json();
@@ -2903,8 +2785,8 @@ async function loadFinalAccountDrilldown(type, from, to) {
             ${data
               .map(
                 (r) => `<tr class="border-t">
-              <td class="border px-2 py-1">${r.description || r.code || ""}</td>
-              <td class="border px-2 py-1 text-right font-mono">${fmt(r.amount)}</td>
+              <td class="border px-2 py-1">${esc(r.description || r.code || "")}</td>
+              <td class="border px-2 py-1 text-right font-mono">${esc(fmt(r.amount))}</td>
             </tr>`,
               )
               .join("")}
@@ -2914,9 +2796,6 @@ async function loadFinalAccountDrilldown(type, from, to) {
       const res = await fetch(
         `/admin/ocda-expenses-analysis?start=${from}&end=${to}&mode=summary`,
         {
-          headers: {
-            Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-          },
         },
       );
       const data = await res.json();
@@ -2935,8 +2814,8 @@ async function loadFinalAccountDrilldown(type, from, to) {
             ${data
               .map(
                 (r) => `<tr class="border-t">
-              <td class="border px-2 py-1">${r.description || r.code || ""}</td>
-              <td class="border px-2 py-1 text-right font-mono">${fmt(r.amount)}</td>
+              <td class="border px-2 py-1">${esc(r.description || r.code || "")}</td>
+              <td class="border px-2 py-1 text-right font-mono">${esc(fmt(r.amount))}</td>
             </tr>`,
               )
               .join("")}
@@ -2959,9 +2838,6 @@ async function loadOCDAExpensesAnalysis({
     const res = await fetch(
       `/admin/ocda-expenses-analysis?${params.toString()}`,
       {
-        headers: {
-          Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-        },
       },
     );
     const data = await res.json();
@@ -2995,9 +2871,9 @@ function renderOCDAExpensesAnalysis(data, mode) {
             .map(
               (row) => `
             <tr>
-              <td class="p-2 border text-center">${row.code}</td>
-              <td class="p-2 border text-center">${row.description}</td>
-              <td class="p-2 border text-center">${formatAmount(row.amount)}</td>
+              <td class="p-2 border text-center">${esc(row.code)}</td>
+              <td class="p-2 border text-center">${esc(row.description)}</td>
+              <td class="p-2 border text-center">${esc(formatAmount(row.amount))}</td>
             </tr>
           `,
             )
@@ -3017,10 +2893,10 @@ function renderOCDAExpensesAnalysis(data, mode) {
       .map(
         ([heading, rows], index) => `
       <div class="mb-4 border rounded overflow-hidden shadow">
-        <button class="w-full text-left px-4 py-2 bg-gray-100 font-bold" onclick="toggleGroup(${index})">
-          ${heading}
+        <button class="w-full text-left px-4 py-2 bg-gray-100 font-bold" data-act="toggleGroup" data-args="${actArgs(Number(index))}">
+          ${esc(heading)}
         </button>
-        <div id="group-${index}" class="hidden px-4 py-2">
+        <div id="group-${esc(index)}" class="hidden px-4 py-2">
           <table class="w-full border border-gray-400" style="border-collapse: collapse;">
             <thead>
               <tr>
@@ -3035,10 +2911,10 @@ function renderOCDAExpensesAnalysis(data, mode) {
                 .map(
                   (row) => `
                 <tr>
-                  <td class="border px-2 py-1 text-center">${formatDate(row.date)}</td>
-                  <td class="border px-2 py-1 text-center">${row.voucher || ""}</td>
-                  <td class="border px-2 py-1 text-center">${row.remark || ""}</td>
-                  <td class="border px-2 py-1 text-center">${formatAmount(row.amount)}</td>
+                  <td class="border px-2 py-1 text-center">${esc(formatDate(row.date))}</td>
+                  <td class="border px-2 py-1 text-center">${esc(row.voucher || "")}</td>
+                  <td class="border px-2 py-1 text-center">${esc(row.remark || "")}</td>
+                  <td class="border px-2 py-1 text-center">${esc(formatAmount(row.amount))}</td>
                 </tr>
               `,
                 )
@@ -3081,9 +2957,6 @@ async function toggleExpenseSummaryDrilldown(index) {
   try {
     const params = new URLSearchParams({ start, end, mode: "detail" });
     const res = await fetch(`/admin/ocda-expenses-analysis?${params}`, {
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     });
     const data = await res.json();
 
@@ -3116,9 +2989,9 @@ async function toggleExpenseSummaryDrilldown(index) {
           ${rows
             .map(
               (r) => `<tr class="border-t">
-            <td class="border px-2 py-1">${formatDate(r.date)}</td>
-            <td class="border px-2 py-1">${r.remark || ""}</td>
-            <td class="border px-2 py-1 text-right font-mono">${formatAmount(r.amount)}</td>
+            <td class="border px-2 py-1">${esc(formatDate(r.date))}</td>
+            <td class="border px-2 py-1">${esc(r.remark || "")}</td>
+            <td class="border px-2 py-1 text-right font-mono">${esc(formatAmount(r.amount))}</td>
           </tr>`,
             )
             .join("")}
@@ -3154,9 +3027,6 @@ async function loadOCDAIncomeAnalysis({
     const res = await fetch(
       `/admin/ocda-income-analysis?${params.toString()}`,
       {
-        headers: {
-          Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-        },
       },
     );
     const data = await res.json();
@@ -3203,9 +3073,6 @@ async function toggleIncomeSummaryDrilldown(index, description) {
       code: description,
     });
     const res = await fetch(`/admin/ocda-income-analysis?${params}`, {
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     });
     const data = await res.json();
 
@@ -3227,9 +3094,9 @@ async function toggleIncomeSummaryDrilldown(index, description) {
           ${transactions
             .map(
               (t) => `<tr class="border-t">
-            <td class="border px-2 py-1">${formatDate(t.date)}</td>
-            <td class="border px-2 py-1">${t.phoneno_name || ""}</td>
-            <td class="border px-2 py-1 text-right font-mono">${formatAmount(t.amount)}</td>
+            <td class="border px-2 py-1">${esc(formatDate(t.date))}</td>
+            <td class="border px-2 py-1">${esc(t.phoneno_name || "")}</td>
+            <td class="border px-2 py-1 text-right font-mono">${esc(formatAmount(t.amount))}</td>
           </tr>`,
             )
             .join("")}
@@ -3273,9 +3140,9 @@ function renderOCDAIncomeAnalysis(data, mode) {
               .map(
                 (row) => `
               <tr>
-                <td class="p-2 border text-center break-words">${row.code || "No Code"}</td>
-                <td class="p-2 border text-center break-words">${row.description?.trim() || row.code || "N/A"}</td>
-                <td class="p-2 border text-center">${formatAmount(row.amount)}</td>
+                <td class="p-2 border text-center break-words">${esc(row.code || "No Code")}</td>
+                <td class="p-2 border text-center break-words">${esc(row.description?.trim() || row.code || "N/A")}</td>
+                <td class="p-2 border text-center">${esc(formatAmount(row.amount))}</td>
               </tr>
             `,
               )
@@ -3290,10 +3157,10 @@ function renderOCDAIncomeAnalysis(data, mode) {
       .map(
         (group, index) => `
       <div class="mb-4 border rounded overflow-hidden shadow">
-        <button class="w-full text-left px-4 py-2 bg-gray-100 font-bold hover:bg-gray-200 focus:outline-none" onclick="toggleIncomeGroup(${index})">
-          ${group.code} (${group.transactions.length} transactions)
+        <button class="w-full text-left px-4 py-2 bg-gray-100 font-bold hover:bg-gray-200 focus:outline-none" data-act="toggleIncomeGroup" data-args="${actArgs(Number(index))}">
+          ${esc(group.code)} (${esc(group.transactions.length)} transactions)
         </button>
-        <div id="income-group-${index}" class="hidden">
+        <div id="income-group-${esc(index)}" class="hidden">
           <div class="overflow-x-auto">
             <table class="w-full border border-gray-400" style="border-collapse: collapse;">
               <thead>
@@ -3309,10 +3176,10 @@ function renderOCDAIncomeAnalysis(data, mode) {
                   .map(
                     (transaction) => `
                   <tr>
-                    <td class="border px-2 py-1 text-center whitespace-nowrap">${formatDate(transaction.date)}</td>
-                    <td class="border px-2 py-1 text-center overflow-hidden" style="word-break: break-all;">${transaction.phoneno_name}</td>
-                    <td class="border px-2 py-1 text-center whitespace-nowrap">${formatAmount(transaction.amount)}</td>
-                    <td class="border px-2 py-1 text-center">${transaction.comment || ""}</td>
+                    <td class="border px-2 py-1 text-center whitespace-nowrap">${esc(formatDate(transaction.date))}</td>
+                    <td class="border px-2 py-1 text-center overflow-hidden" style="word-break: break-all;">${esc(transaction.phoneno_name)}</td>
+                    <td class="border px-2 py-1 text-center whitespace-nowrap">${esc(formatAmount(transaction.amount))}</td>
+                    <td class="border px-2 py-1 text-center">${esc(transaction.comment || "")}</td>
                   </tr>
                 `,
                   )
@@ -3355,11 +3222,11 @@ function showAccountSummary() {
     "accountSummaryData",
     (row) => `
     <tr class="border-t">
-      <td class="p-2">${row.phoneno}</td>
-      <td class="p-2">${formatDate(row.transdate)}</td>
-      <td class="p-2">${formatAmount(row.amount)}</td>
-      <td class="p-2">${row.remark}</td>
-      <td class="p-2">${formatDate(row.paydate)}</td>     
+      <td class="p-2">${esc(row.phoneno)}</td>
+      <td class="p-2">${esc(formatDate(row.transdate))}</td>
+      <td class="p-2">${esc(formatAmount(row.amount))}</td>
+      <td class="p-2">${esc(row.remark)}</td>
+      <td class="p-2">${esc(formatDate(row.paydate))}</td>     
     </tr>
   `,
   );
@@ -3371,9 +3238,6 @@ function showAccountSummary() {
 async function loadPaymentScheduleDropdown() {
   try {
     const res = await fetch("/admin/incomeclass", {
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     });
     const data = await res.json();
     const sel = document.getElementById("psRemark");
@@ -3422,14 +3286,11 @@ async function loadPaymentSchedule() {
       remark,
     });
     const res = await fetch(`/admin/payment-schedule?${params}`, {
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     });
     const data = await res.json();
 
     if (!res.ok) {
-      result.innerHTML = `<p class="text-red-500 p-4">${data.message}</p>`;
+      result.innerHTML = `<p class="text-red-500 p-4">${esc(data.message)}</p>`;
       return;
     }
 
@@ -3473,7 +3334,7 @@ function buildPaymentScheduleTable(data, remarkLabel) {
   const spansTwoYears = columns.some((c) => c.year !== columns[0].year);
   const colHeaders = columns.map((c) =>
     spansTwoYears
-      ? `${MONTH_NAMES[c.month - 1]}<br><span style="font-size:10px;font-weight:normal">${c.year}</span>`
+      ? `${esc(MONTH_NAMES[c.month - 1])}<br><span style="font-size:10px;font-weight:normal">${esc(c.year)}</span>`
       : MONTH_NAMES[c.month - 1],
   );
 
@@ -3489,7 +3350,7 @@ function buildPaymentScheduleTable(data, remarkLabel) {
       <tr>
         <th class="ps-cell ps-hdr" rowspan="2">SN</th>
         <th class="ps-cell ps-hdr" rowspan="2">NAMES</th>
-        <th class="ps-cell ps-hdr" colspan="${columns.length}">${incomeLabel}</th>
+        <th class="ps-cell ps-hdr" colspan="${esc(columns.length)}">${esc(incomeLabel)}</th>
         <th class="ps-cell ps-hdr" rowspan="2">TOTAL</th>
       </tr>
       <tr>
@@ -3501,10 +3362,10 @@ function buildPaymentScheduleTable(data, remarkLabel) {
     .map(
       (m, i) => `
     <tr>
-      <td class="ps-cell ps-sn">${i + 1}</td>
-      <td class="ps-cell ps-name">${m.fullname}</td>
-      ${m.monthly.map((amt) => `<td class="ps-cell ps-amt">${fmtAmt(amt)}</td>`).join("")}
-      <td class="ps-cell ps-total">${fmtAmt(m.total)}</td>
+      <td class="ps-cell ps-sn">${esc(i + 1)}</td>
+      <td class="ps-cell ps-name">${esc(m.fullname)}</td>
+      ${m.monthly.map((amt) => `<td class="ps-cell ps-amt">${esc(fmtAmt(amt))}</td>`).join("")}
+      <td class="ps-cell ps-total">${esc(fmtAmt(m.total))}</td>
     </tr>
   `,
     )
@@ -3515,7 +3376,7 @@ function buildPaymentScheduleTable(data, remarkLabel) {
       <td class="ps-cell" colspan="2">GRAND TOTAL</td>
       ${columns.map(() => `<td class="ps-cell"></td>`).join("")}
       <td class="ps-cell ps-grand" colspan="2">
-        <span class="ps-grand-val">${fmtAmt(grandTotal)}</span>
+        <span class="ps-grand-val">${esc(fmtAmt(grandTotal))}</span>
       </td>
     </tr>`;
 
@@ -3632,13 +3493,13 @@ async function loadStaticTable(type) {
             row.Id !== undefined
               ? row.Id
               : `${encodeURIComponent(row.ward)}|${encodeURIComponent(row.Quarter)}`;
-          return `<tr data-id="${key}" class="hover:bg-gray-50">
-          <td data-field="ward" contenteditable="false" class="text-center py-2 px-3 border border-gray-300">${row.ward || ""}</td>
-          <td data-field="Quarter" contenteditable="false" class="text-center py-2 px-3 border border-gray-300">${row.Quarter || ""}</td>
+          return `<tr data-id="${esc(key)}" class="hover:bg-gray-50">
+          <td data-field="ward" contenteditable="false" class="text-center py-2 px-3 border border-gray-300">${esc(row.ward || "")}</td>
+          <td data-field="Quarter" contenteditable="false" class="text-center py-2 px-3 border border-gray-300">${esc(row.Quarter || "")}</td>
           <td class="text-center py-2 px-3 border border-gray-300">
             <div class="flex justify-center gap-4">
-              <button class="px-3 py-1 bg-yellow-500 hover:bg-yellow-600 text-white rounded text-xs" onclick="editRow('wards', '${row.ward}', '${row.Quarter}', this)">Edit</button>
-              <button class="px-3 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-xs" onclick="deleteRow('wards', '${row.ward}', '${row.Quarter}')">Delete</button>
+              <button class="px-3 py-1 bg-yellow-500 hover:bg-yellow-600 text-white rounded text-xs" data-act="editRow" data-args="${actArgs("wards", String(row.ward), String(row.Quarter), "@this")}">Edit</button>
+              <button class="px-3 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-xs" data-act="deleteRow" data-args="${actArgs("wards", String(row.ward), String(row.Quarter))}">Delete</button>
             </div>
           </td>
         </tr>`;
@@ -3648,13 +3509,13 @@ async function loadStaticTable(type) {
             row.Id !== undefined
               ? row.Id
               : `${encodeURIComponent(row.Htitle)}|${encodeURIComponent(row.titlerank)}`;
-          return `<tr data-id="${key}" class="hover:bg-gray-50">
-          <td data-field="Htitle" contenteditable="false" class="text-center py-2 px-3 border border-gray-300">${row.Htitle || ""}</td>
-          <td data-field="titlerank" contenteditable="false" class="text-center py-2 px-3 border border-gray-300">${row.titlerank || ""}</td>
+          return `<tr data-id="${esc(key)}" class="hover:bg-gray-50">
+          <td data-field="Htitle" contenteditable="false" class="text-center py-2 px-3 border border-gray-300">${esc(row.Htitle || "")}</td>
+          <td data-field="titlerank" contenteditable="false" class="text-center py-2 px-3 border border-gray-300">${esc(row.titlerank || "")}</td>
           <td class="text-center py-2 px-3 border border-gray-300">
             <div class="flex justify-center gap-4">
-              <button class="px-3 py-1 bg-yellow-500 hover:bg-yellow-600 text-white rounded text-xs" onclick="editRow('hontitles', '${row.Htitle}', '${row.titlerank}', this)">Edit</button>
-              <button class="px-3 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-xs" onclick="deleteRow('hontitles', '${row.Htitle}', '${row.titlerank}')">Delete</button>
+              <button class="px-3 py-1 bg-yellow-500 hover:bg-yellow-600 text-white rounded text-xs" data-act="editRow" data-args="${actArgs("hontitles", String(row.Htitle), String(row.titlerank), "@this")}">Edit</button>
+              <button class="px-3 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-xs" data-act="deleteRow" data-args="${actArgs("hontitles", String(row.Htitle), String(row.titlerank))}">Delete</button>
             </div>
           </td>
         </tr>`;
@@ -3667,12 +3528,12 @@ async function loadStaticTable(type) {
           const field = fieldMap[type];
           const key =
             row.Id !== undefined ? row.Id : encodeURIComponent(row[field]);
-          return `<tr data-id="${key}" class="hover:bg-gray-50">
-          <td data-field="${field}" contenteditable="false" class="text-center py-2 px-3 border border-gray-300">${row[field] || ""}</td>
+          return `<tr data-id="${esc(key)}" class="hover:bg-gray-50">
+          <td data-field="${esc(field)}" contenteditable="false" class="text-center py-2 px-3 border border-gray-300">${esc(row[field] || "")}</td>
           <td class="text-center py-2 px-3 border border-gray-300">
             <div class="flex justify-center gap-4">
-              <button class="px-3 py-1 bg-yellow-500 hover:bg-yellow-600 text-white rounded text-xs" onclick="editRow('${type}', '${row[field]}', null, this)">Edit</button>
-              <button class="px-3 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-xs" onclick="deleteRow('${type}', '${row[field]}')">Delete</button>
+              <button class="px-3 py-1 bg-yellow-500 hover:bg-yellow-600 text-white rounded text-xs" data-act="editRow" data-args="${actArgs(String(type), String(row[field]), null, "@this")}">Edit</button>
+              <button class="px-3 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-xs" data-act="deleteRow" data-args="${actArgs(String(type), String(row[field]))}">Delete</button>
             </div>
           </td>
         </tr>`;
@@ -3817,7 +3678,6 @@ document
     e.preventDefault();
     const submitBtn = e.target.querySelector("button[type=submit]");
 
-    const token = localStorage.getItem("adminToken");
     const adminId = localStorage.getItem("adminId");
     const title = document.getElementById("noticeTitle").value;
     const content = document.getElementById("noticeContent").value;
@@ -3838,7 +3698,6 @@ document
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({ title, content, type }),
       });
@@ -3886,18 +3745,18 @@ async function loadNotices() {
     list.innerHTML = notices
       .map(
         (n) => `
-      <div class="mb-4 p-4 border rounded shadow" data-notice-id="${n.id}">
-        <div class="font-bold">${n.title} <span class="text-xs text-gray-500">[${n.type}]</span></div>
-        <div class="text-gray-700">${n.content}</div>
-        <div class="text-xs text-gray-400">${new Date(n.created_at).toLocaleString()}</div>
+      <div class="mb-4 p-4 border rounded shadow" data-notice-id="${esc(n.id)}">
+        <div class="font-bold">${esc(n.title)} <span class="text-xs text-gray-500">[${esc(n.type)}]</span></div>
+        <div class="text-gray-700">${esc(n.content)}</div>
+        <div class="text-xs text-gray-400">${esc(new Date(n.created_at).toLocaleString())}</div>
         <div class="mt-2 flex space-x-2">
             <button class="bg-yellow-500 hover:bg-yellow-600 text-white text-sm py-1 px-3 rounded edit-notice-btn"
-                    data-id="${n.id}" 
-                    data-title="${n.title}" 
-                    data-content="${n.content}" 
-                    data-type="${n.type}">Edit</button>
+                    data-id="${esc(n.id)}" 
+                    data-title="${esc(n.title)}" 
+                    data-content="${esc(n.content)}" 
+                    data-type="${esc(n.type)}">Edit</button>
             <button class="bg-red-500 hover:bg-red-600 text-white text-sm py-1 px-3 rounded delete-notice-btn"
-                    data-id="${n.id}">Delete</button>
+                    data-id="${esc(n.id)}">Delete</button>
         </div>
       </div>
     `,
@@ -3968,16 +3827,11 @@ function attachNoticeEventListeners() {
 // Function to supdate request
 async function updateNotice(id, title, content, type) {
   try {
-    const token = `Bearer ${localStorage.getItem("adminToken")}`;
-    if (!token) {
-      throw new Error("Token not found in localStorage. Please log in.");
-    }
 
     const res = await fetch(`${BASE_URL}/admin/notices/${id}`, {
       method: "PUT",
       headers: {
         "Content-Type": "application/json",
-        Authorization: token,
       },
       body: JSON.stringify({ title, content, type }),
     });
@@ -4003,16 +3857,9 @@ async function updateNotice(id, title, content, type) {
 // Function to delete request
 async function deleteNotice(id) {
   try {
-    const token = `Bearer ${localStorage.getItem("adminToken")}`;
-    if (!token) {
-      throw new Error("Token not found in localStorage. Please log in.");
-    }
 
     const res = await fetch(`${BASE_URL}/admin/notices/${id}`, {
       method: "DELETE",
-      headers: {
-        Authorization: token,
-      },
     });
 
     if (!res.ok) {
@@ -4044,9 +3891,6 @@ document.querySelectorAll(".tab-button").forEach((btn) => {
 async function loadContactUs() {
   try {
     const res = await fetch("/admin/contactus", {
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     });
     if (res.ok) {
       const data = await res.json();
@@ -4079,7 +3923,6 @@ async function saveContactUs() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
       },
       body: JSON.stringify({ title, content }),
     });
@@ -4107,9 +3950,6 @@ async function loadFaqAdmin() {
 
   try {
     const res = await fetch("/admin/faq", {
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     });
     const data = await res.json();
 
@@ -4122,16 +3962,16 @@ async function loadFaqAdmin() {
     list.innerHTML = data
       .map(
         (item) => `
-      <div class="border rounded p-4 bg-white" id="faq-item-${item.id}">
+      <div class="border rounded p-4 bg-white" id="faq-item-${esc(item.id)}">
         <div class="flex justify-between items-start gap-2">
           <div class="flex-1">
-            <p class="font-semibold text-sm faq-question">${item.question}</p>
-            <p class="text-sm text-gray-600 mt-1 faq-answer">${item.answer}</p>
+            <p class="font-semibold text-sm faq-question">${esc(item.question)}</p>
+            <p class="text-sm text-gray-600 mt-1 faq-answer">${esc(item.answer)}</p>
           </div>
           <div class="flex gap-2 shrink-0">
-            <button onclick="editFaqEntry(${item.id}, \`${item.question.replace(/`/g, "\\`")}\`, \`${item.answer.replace(/`/g, "\\`")}\`)"
+            <button data-act="editFaqEntry" data-args="${actArgs(Number(item.id), String(item.question), String(item.answer))}"
               class="px-2 py-1 bg-yellow-500 text-white rounded text-xs">Edit</button>
-            <button onclick="deleteFaqEntry(${item.id})"
+            <button data-act="deleteFaqEntry" data-args="${actArgs(Number(item.id))}"
               class="px-2 py-1 bg-red-600 text-white rounded text-xs">Delete</button>
           </div>
         </div>
@@ -4163,7 +4003,6 @@ async function addFaqEntry() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
       },
       body: JSON.stringify({ question, answer }),
     });
@@ -4197,16 +4036,16 @@ function editFaqEntry(id, question, answer) {
       <h3 class="text-lg font-bold mb-4">Edit FAQ Entry</h3>
       <div class="mb-3">
         <label class="block text-sm font-medium mb-1">Question</label>
-        <input type="text" id="editFaqQuestion" value="${question.replace(/"/g, "&quot;")}" class="border rounded w-full px-3 py-2 text-sm" />
+        <input type="text" id="editFaqQuestion" value="${esc(question)}" class="border rounded w-full px-3 py-2 text-sm" />
       </div>
       <div class="mb-4">
         <label class="block text-sm font-medium mb-1">Answer</label>
-        <textarea id="editFaqAnswer" rows="5" class="border rounded w-full px-3 py-2 text-sm">${answer}</textarea>
+        <textarea id="editFaqAnswer" rows="5" class="border rounded w-full px-3 py-2 text-sm">${esc(answer)}</textarea>
       </div>
       <div class="flex gap-2 justify-end">
-        <button onclick="document.getElementById('faqEditModal').remove()"
+        <button data-act="removeEl" data-args='["faqEditModal"]'
           class="px-4 py-2 bg-gray-300 rounded text-sm">Cancel</button>
-        <button id="saveFaqEditBtn" onclick="saveFaqEdit(${id})"
+        <button id="saveFaqEditBtn" data-act="saveFaqEdit" data-args="${actArgs(Number(id))}"
           class="px-4 py-2 bg-blue-600 text-white rounded text-sm">Save</button>
       </div>
     </div>
@@ -4232,7 +4071,6 @@ async function saveFaqEdit(id) {
       method: "PUT",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
       },
       body: JSON.stringify({ question, answer }),
     });
@@ -4260,9 +4098,6 @@ async function deleteFaqEntry(id) {
   try {
     const res = await fetch(`/admin/faq/${id}`, {
       method: "DELETE",
-      headers: {
-        Authorization: `Bearer ${localStorage.getItem("adminToken")}`,
-      },
     });
     const result = await res.json();
     if (res.ok) {
@@ -4456,23 +4291,23 @@ async function exportMembers(type) {
     win.print();
     return;
   }
-  await OCDAPDF.run(pdfButton(`button[onclick="exportMembers('pdf')"]`), () => OCDAReports.members(), pdfError);
+  await OCDAPDF.run(pdfButton(`button[data-act="exportMembers"][data-args='["pdf"]']`), () => OCDAReports.members(), pdfError);
 }
 
 async function exportMemberLedgerToPDF() {
   const start = document.getElementById("startDate")?.value || "";
   const end = document.getElementById("endDate")?.value || "";
-  await OCDAPDF.run(pdfButton("button[onclick='exportMemberLedgerToPDF()']"), () => OCDAReports.memberLedger({ start, end }), pdfError);
+  await OCDAPDF.run(pdfButton(`button[data-act="exportMemberLedgerToPDF"]`), () => OCDAReports.memberLedger({ start, end }), pdfError);
 }
 
 async function exportSummaryToPDF() {
-  await OCDAPDF.run(pdfButton(".section-actions button[onclick='exportSummaryToPDF()']"), () => OCDAReports.monthlySummary(), pdfError);
+  await OCDAPDF.run(pdfButton(`.section-actions button[data-act="exportSummaryToPDF"]`), () => OCDAReports.monthlySummary(), pdfError);
 }
 
 async function exportFinalAccountToPDF() {
   const from = document.getElementById("finalAccountFrom")?.value;
   const to = document.getElementById("finalAccountTo")?.value;
-  await OCDAPDF.run(pdfButton("button[onclick='exportFinalAccountToPDF()']"), () => OCDAReports.finalAccount({ from, to }), pdfError);
+  await OCDAPDF.run(pdfButton(`button[data-act="exportFinalAccountToPDF"]`), () => OCDAReports.finalAccount({ from, to }), pdfError);
 }
 
 async function exportEnquiry(type) {
@@ -4489,7 +4324,7 @@ async function exportEnquiry(type) {
   const ids = { member: "enquiry-member", ward: "enquiry-ward", quarter: "enquiry-quarter" };
   const param = document.getElementById(ids[enquiryType])?.value || "ALL";
   await OCDAPDF.run(
-    pdfButton(`button[onclick="exportEnquiry('pdf')"]`),
+    pdfButton(`button[data-act="exportEnquiry"][data-args='["pdf"]']`),
     () => OCDAReports.enquiry({ type: enquiryType, param, mode: form.detail.checked ? "detail" : "summary", start: form.start.value, end: form.end.value }),
     pdfError,
   );
@@ -4509,7 +4344,7 @@ async function exportOCDAReportToPDF() {
   const form = document.getElementById("ocdaIncomeAnalysisForm");
   if (!form) return;
   await OCDAPDF.run(
-    pdfButton("button[onclick='exportOCDAReportToPDF()']"),
+    pdfButton(`button[data-act="exportOCDAReportToPDF"]`),
     () => OCDAReports.incomeAnalysis({ mode: form.mode.value, start: form.start.value, end: form.end.value, code: form.code.value || "ALL" }),
     pdfError,
   );
@@ -4518,7 +4353,7 @@ async function exportOCDAReportToPDF() {
 async function exportPaymentScheduleToPDF() {
   const sel = document.getElementById("psRemark");
   await OCDAPDF.run(
-    pdfButton("button[onclick='exportPaymentScheduleToPDF()']"),
+    pdfButton(`button[data-act="exportPaymentScheduleToPDF"]`),
     () => OCDAReports.paymentSchedule({
       fromMonth: document.getElementById("psFromMonth").value,
       fromYear: document.getElementById("psFromYear").value,

@@ -7,7 +7,7 @@
   <meta name="description" content="Registering gives you a member account where you can keep your details current and see your dues receipts.">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#edf4f9">
-  <script>(function(){var t;try{t=localStorage.getItem("ocda-theme")}catch(e){}if(t!=="light"&&t!=="dark")t=window.matchMedia&&matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.setAttribute("data-theme",t)})();</script>
+  <script src="/script/theme-init.js"></script>
   <link rel="icon" href="/photos/favicon.ico" sizes="any">
   <link rel="apple-touch-icon" href="/photos/apple-touch-icon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -178,7 +178,7 @@
                 <input type="password" id="password" name="password" autocomplete="new-password" required>
                 <button type="button" class="password-toggle" data-password-toggle="password" aria-label="Show password" aria-pressed="false"><svg class="eye-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg><svg class="eye-closed" style="display:none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 20c-7 0-11-8-11-8a21.7 21.7 0 0 1 4.6-5.94M9.9 4.24A9.1 9.1 0 0 1 12 4c7 0 11 8 11 8a21.8 21.8 0 0 1-2.16 3.19M1 1l22 22"/><path d="M9.5 9.5a3 3 0 0 0 4 4"/></svg></button>
               </div>
-              <span class="hint">At least 6 characters.</span>
+              <span class="hint">At least 8 characters. Not your name, phone number or a common word.</span>
               <div class="error" id="passwordError"></div>
             </div>
             <div class="field">

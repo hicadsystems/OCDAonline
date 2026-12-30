@@ -27,8 +27,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const btn = form.querySelector("button[type=submit]");
     O.setBusy(btn, true, "Signing in…");
     try {
-      const data = await O.api("/login", { method: "POST", body: { identifier, password } });
-      try { localStorage.setItem("loggedInPhone", data.phoneNumber); } catch (_) {}
+      await O.api("/login", { method: "POST", body: { identifier, password } });
       location.href = "/dashboard";
     } catch (err) {
       O.setBusy(btn, false);

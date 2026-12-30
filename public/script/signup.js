@@ -71,7 +71,7 @@ document.addEventListener("DOMContentLoaded", () => {
     else if (!O.validPhone(d.phoneNumber)) fail("phoneNumber", "Enter a Nigerian mobile number, e.g. 08012345678.");
     if (d.phoneNo2 && !O.validPhone(d.phoneNo2)) fail("phoneNo2", "Enter a Nigerian mobile number, or leave this blank.");
     if (d.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(d.email)) fail("email", "Enter a valid email address, or leave this blank.");
-    if ((d.password || "").length < 6) fail("password", "Use at least 6 characters.");
+    if ((d.password || "").length < 8) fail("password", "Use at least 8 characters.");
     if (d.password !== d.retypePassword) fail("retypePassword", "The passwords don't match.");
     if (!document.getElementById("acceptRules").checked) fail("acceptRules", "You need to accept the association's rules to register.");
 
@@ -85,8 +85,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const btn = document.getElementById("submitBtn");
     O.setBusy(btn, true, "Creating your account…");
     try {
-      const data = await O.api("/signup", { method: "POST", body: d });
-      try { localStorage.setItem("loggedInPhone", data.phoneNumber); } catch (_) {}
+      await O.api("/signup", { method: "POST", body: d });
       O.showAlert("successMessage", "Account created. Taking you to your dashboard…", "success");
       setTimeout(() => (location.href = "/dashboard"), 900);
     } catch (err) {

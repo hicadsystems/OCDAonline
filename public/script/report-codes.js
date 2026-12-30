@@ -17,7 +17,7 @@
     if (!selects.length) return;
     const src = SOURCES[kind];
     try {
-      const res = await fetch(src.url, { headers: { Authorization: `Bearer ${localStorage.getItem("adminToken") || ""}` } });
+      const res = await fetch(src.url);
       if (!res.ok) return;
       const rows = await res.json();
       if (!Array.isArray(rows)) return;

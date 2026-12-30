@@ -10,8 +10,12 @@ function parseMSSQLInputs(query, mssqlInputs = []) {
   const orderedParams = paramOrder.map(name => {
     const input = mssqlInputs.find(i => i.name === name);
     if (!input) {
-      console.error('Inputs passed:', mssqlInputs);
       throw new Error(`Missing input value for @${name}`);
+    }
+    // Lists and objects from a request must never reach the database driver
+    const v = input.value;
+    if (v !== null && typeof v === 'object' && !(v instanceof Date)) {
+      throw Object.assign(new Error(`@${name} must be a single value`), { status: 400 });
     }
     return input.value === undefined ? null : input.value;
   });

@@ -7,22 +7,14 @@
   <title>Admin console — OCDA</title>
   <meta name="robots" content="noindex">
   <meta name="color-scheme" content="light dark">
-  <script>(function(){var t;try{t=localStorage.getItem("ocda-theme")}catch(e){}if(t!=="light"&&t!=="dark")t=window.matchMedia&&matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.setAttribute("data-theme",t)})();</script>
-  <script>
-    // Send signed-out visitors and view-only admins to the right place before anything renders
-    (function () {
-      var t = localStorage.getItem("adminToken");
-      if (!t || t === "null") { location.replace("/adminlog.html"); return; }
-      if (localStorage.getItem("adminRole") === "VIEWADMIN") location.replace("/viewadmin-dashboard.html");
-    })();
-  </script>
+  <script src="/script/theme-init.js"></script>
   <link rel="icon" href="/photos/favicon.ico" sizes="any">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..700&family=Public+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/styles/tokens.css">
   <link rel="stylesheet" href="/styles/admin-theme.css">
-  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="/styles/tailwind.css">
   <style>
     .pdf-export-enhanced { background-color: white; color: #000; font-size: 14px; font-family: Arial, sans-serif; }
     .pdf-export-enhanced table { width: 100%; border-collapse: collapse; }
@@ -63,6 +55,7 @@
       <nav class="admin-nav" aria-label="Admin">
           <button class="tab-button" data-tab="member-list"><i data-lucide="users"></i><span>OCDA Members</span></button>
           <button class="tab-button" data-tab="create-admin" id="adminTabBtn"><i data-lucide="shield"></i><span>Administrators</span></button>
+          <button class="tab-button" data-tab="audit-section" id="auditTabBtn"><i data-lucide="history"></i><span>Audit Trail</span></button>
           <button class="tab-button" data-tab="ledger-entry"><i data-lucide="receipt"></i><span>Ledger Entry</span></button>
           <button class="tab-button" data-tab="ocda-expense"><i data-lucide="wallet"></i><span>OCDA Expense</span></button>
           <div id="receiptTabWrapper">
@@ -88,7 +81,9 @@
           <button class="tab-button" data-tab="faq-section"><i data-lucide="help-circle"></i><span>FAQ</span></button>
           <button class="tab-button" data-tab="change-PhoneNumber"><i data-lucide="phone"></i><span>Change PhoneNumber</span></button>
           <button type="button" class="admin-theme" data-theme-toggle aria-label="Switch theme"><svg class="i-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 1 1 9.8 3.5a6.6 6.6 0 0 0 10.7 10.7z"/></svg><svg class="i-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg><span data-theme-label>Dark mode</span></button>
-          <button type="button" class="admin-logout" onclick="adminLogout()"><i data-lucide="log-out"></i><span>Logout</span></button>
+          <button type="button" class="admin-theme" data-act="openMySecurity"><i data-lucide="key-round"></i><span>My security</span></button>
+          <button type="button" class="admin-theme" data-act="lockNow"><i data-lucide="lock"></i><span>Lock</span></button>
+          <button type="button" class="admin-logout" data-act="adminLogout"><i data-lucide="log-out"></i><span>Logout</span></button>
       </nav>
     </aside>
 
@@ -125,7 +120,7 @@
 <form id="createAdminForm" class="space-y-4">
           <input type="text" name="fullname" placeholder="Full Name" required class="w-full p-3 border rounded" />
           <input type="email" name="email" placeholder="Email" required class="w-full p-3 border rounded" />
-          <input type="password" name="password" placeholder="Password (at least 8 characters)" minlength="8" autocomplete="new-password" required class="w-full p-3 border rounded" />
+          <input type="password" name="password" placeholder="Password (at least 10 characters)" minlength="10" autocomplete="new-password" required class="w-full p-3 border rounded" />
           <select name="role" class="w-full p-3 border rounded">
             <option value="admin">Admin</option>
             <option value="superadmin">Super Admin</option>
@@ -160,7 +155,7 @@
         <div id="editAdminModal"
           class="fixed inset-0 bg-black bg-opacity-40 flex items-center justify-center z-50 hidden">
           <div class="bg-white p-6 rounded shadow-md w-full max-w-md relative">
-            <button onclick="document.getElementById('editAdminModal').classList.add('hidden')"
+            <button data-act="hide" data-args='["editAdminModal"]'
               class="absolute top-2 right-2 text-gray-500">&times;</button>
             <h2 class="text-lg font-bold mb-4">Edit Admin</h2>
             <form id="editAdminForm" class="space-y-4">
@@ -182,16 +177,41 @@
                 </select>
               </div>
               <div>
-                <label class="block mb-1" for="editAdminPassword">New password <span class="text-gray-500 text-sm">(optional, at least 8 characters)</span></label>
+                <label class="block mb-1" for="editAdminPassword">New password <span class="text-gray-500 text-sm">(optional, at least 10 characters)</span></label>
                 <input type="password" name="password" id="editAdminPassword" autocomplete="new-password" class="w-full p-2 border rounded" placeholder="Leave blank to keep the current password">
               </div>
               <div class="flex gap-2 mt-4">
                 <button type="submit" class="bg-blue-600 text-white px-4 py-2 rounded">Save Changes</button>
-                <button type="button" onclick="document.getElementById('editAdminModal').classList.add('hidden')"
+                <button type="button" data-act="hide" data-args='["editAdminModal"]'
                   class="bg-gray-400 text-white px-4 py-2 rounded">Cancel</button>
               </div>
             </form>
           </div>
+        </div>
+      </section>
+
+      <!-- Audit trail (super administrators) -->
+      <section id="audit-section" class="tab-content hidden">
+        <h2 class="text-2xl font-semibold mb-4">Audit Trail</h2>
+        <p class="text-sm text-gray-600 mb-4">Every change, administrator sign-in and refused change. Entries can't be edited or deleted.</p>
+        <form id="auditForm" class="flex flex-wrap items-end gap-2 mb-4">
+          <label class="text-sm">Search<br><input id="auditSearch" class="border rounded px-3 py-2" placeholder="Email, action or detail"></label>
+          <label class="text-sm">From<br><input id="auditFrom" type="date" class="border rounded px-3 py-2"></label>
+          <label class="text-sm">To<br><input id="auditTo" type="date" class="border rounded px-3 py-2"></label>
+          <button type="submit" class="bg-blue-600 text-white px-4 py-2 rounded">Search</button>
+          <button type="button" id="auditCheck" class="bg-green-600 text-white px-4 py-2 rounded">Check for tampering</button>
+        </form>
+        <p id="auditNote" role="status" class="text-sm mb-2"></p>
+        <div class="overflow-auto rounded shadow bg-white">
+          <table class="min-w-full text-sm text-left" data-no-paginate>
+            <thead class="bg-gray-200 text-gray-700"><tr><th class="p-2">Time</th><th class="p-2">Who</th><th class="p-2">Role</th><th class="p-2">Action</th><th class="p-2">Result</th><th class="p-2">Address</th><th class="p-2">Detail</th></tr></thead>
+            <tbody id="auditRows"></tbody>
+          </table>
+        </div>
+        <div class="flex items-center gap-2 mt-2">
+          <button type="button" id="auditPrev" class="px-4 py-2 border rounded">Newer</button>
+          <span id="auditPage" class="text-sm text-gray-600"></span>
+          <button type="button" id="auditNext" class="px-4 py-2 border rounded">Older</button>
         </div>
       </section>
 
@@ -237,7 +257,7 @@
             <p class="rc-hint">Summaries can only be generated for completed months, in order.</p>
             <div class="rc-actions">
               <button type="reset" class="bg-gray-300 text-gray-700 px-4 py-2 rounded">Clear</button>
-              <button type="button" class="bg-green-600 text-white px-4 py-2 rounded flex items-center gap-2" onclick="exportSummaryToPDF()"><i data-lucide="download" class="w-4 h-4"></i>Export PDF</button>
+              <button type="button" class="bg-green-600 text-white px-4 py-2 rounded flex items-center gap-2" data-act="exportSummaryToPDF"><i data-lucide="download" class="w-4 h-4"></i>Export PDF</button>
               <button type="submit" class="bg-blue-600 text-white px-4 py-2 rounded flex items-center gap-2"><i data-lucide="play" class="w-4 h-4"></i>Generate</button>
             </div>
           </form>
@@ -276,9 +296,9 @@
               <div class="rc-field"><label for="finalAccountTo">End date</label><input type="date" id="finalAccountTo"></div>
             </div>
             <div class="rc-actions">
-              <button type="button" class="bg-gray-300 text-gray-700 px-4 py-2 rounded" onclick="document.getElementById('finalAccountFrom').value='';document.getElementById('finalAccountTo').value='';document.getElementById('finalAccountResult').innerHTML='';">Clear</button>
-              <button type="button" class="bg-green-600 text-white px-4 py-2 rounded flex items-center gap-2" onclick="exportFinalAccountToPDF()"><i data-lucide="download" class="w-4 h-4"></i>Export PDF</button>
-              <button type="button" class="bg-blue-600 text-white px-4 py-2 rounded flex items-center gap-2" onclick="loadFinalAccount()"><i data-lucide="play" class="w-4 h-4"></i>Generate</button>
+              <button type="button" class="bg-gray-300 text-gray-700 px-4 py-2 rounded" data-act="clearEls" data-args='["finalAccountFrom","finalAccountTo","finalAccountResult"]'>Clear</button>
+              <button type="button" class="bg-green-600 text-white px-4 py-2 rounded flex items-center gap-2" data-act="exportFinalAccountToPDF"><i data-lucide="download" class="w-4 h-4"></i>Export PDF</button>
+              <button type="button" class="bg-blue-600 text-white px-4 py-2 rounded flex items-center gap-2" data-act="loadFinalAccount"><i data-lucide="play" class="w-4 h-4"></i>Generate</button>
             </div>
           </div>
         </div>
@@ -309,10 +329,10 @@
               <div class="rc-field rc-span-2"><label for="psRemark">Income classification</label><select id="psRemark"><option value="ALL">All classifications</option></select></div>
             </div>
             <div class="rc-actions">
-              <button type="button" class="bg-gray-300 text-gray-700 px-4 py-2 rounded" onclick="clearPaymentSchedule()">Clear</button>
-              <button type="button" onclick="printPaymentSchedule()" class="bg-gray-600 text-white px-4 py-2 rounded flex items-center gap-2"><i data-lucide="printer" class="w-4 h-4"></i>Print</button>
-              <button type="button" class="bg-green-600 text-white px-4 py-2 rounded flex items-center gap-2" onclick="exportPaymentScheduleToPDF()"><i data-lucide="download" class="w-4 h-4"></i>Export PDF</button>
-              <button type="button" class="bg-blue-600 text-white px-4 py-2 rounded flex items-center gap-2" onclick="loadPaymentSchedule()"><i data-lucide="play" class="w-4 h-4"></i>Generate</button>
+              <button type="button" class="bg-gray-300 text-gray-700 px-4 py-2 rounded" data-act="clearPaymentSchedule">Clear</button>
+              <button type="button" data-act="printPaymentSchedule" class="bg-gray-600 text-white px-4 py-2 rounded flex items-center gap-2"><i data-lucide="printer" class="w-4 h-4"></i>Print</button>
+              <button type="button" class="bg-green-600 text-white px-4 py-2 rounded flex items-center gap-2" data-act="exportPaymentScheduleToPDF"><i data-lucide="download" class="w-4 h-4"></i>Export PDF</button>
+              <button type="button" class="bg-blue-600 text-white px-4 py-2 rounded flex items-center gap-2" data-act="loadPaymentSchedule"><i data-lucide="play" class="w-4 h-4"></i>Generate</button>
             </div>
           </div>
         </div>
@@ -345,7 +365,7 @@
             </div>
             <div class="rc-actions">
               <button type="reset" class="bg-gray-300 text-gray-700 px-4 py-2 rounded">Clear</button>
-              <button type="button" onclick="exportOCDAExpReportToPDF()" id="exportExpensesBtn" class="bg-green-600 text-white px-4 py-2 rounded flex items-center gap-2"><i data-lucide="download" class="w-4 h-4"></i>Export PDF</button>
+              <button type="button" data-act="exportOCDAExpReportToPDF" id="exportExpensesBtn" class="bg-green-600 text-white px-4 py-2 rounded flex items-center gap-2"><i data-lucide="download" class="w-4 h-4"></i>Export PDF</button>
               <button type="submit" class="bg-blue-600 text-white px-4 py-2 rounded flex items-center gap-2"><i data-lucide="play" class="w-4 h-4"></i>Generate</button>
             </div>
           </form>
@@ -380,7 +400,7 @@
             </div>
             <div class="rc-actions">
               <button type="reset" class="bg-gray-300 text-gray-700 px-4 py-2 rounded">Clear</button>
-              <button type="button" onclick="exportOCDAReportToPDF()" class="bg-green-600 text-white px-4 py-2 rounded flex items-center gap-2"><i data-lucide="download" class="w-4 h-4"></i>Export PDF</button>
+              <button type="button" data-act="exportOCDAReportToPDF" class="bg-green-600 text-white px-4 py-2 rounded flex items-center gap-2"><i data-lucide="download" class="w-4 h-4"></i>Export PDF</button>
               <button type="submit" class="bg-blue-600 text-white px-4 py-2 rounded flex items-center gap-2"><i data-lucide="play" class="w-4 h-4"></i>Generate</button>
             </div>
           </form>
@@ -685,10 +705,10 @@
               <div class="rc-field"><label for="endDate">End date</label><input type="date" id="endDate"></div>
             </div>
             <div class="rc-actions">
-              <button type="button" class="bg-gray-300 text-gray-700 px-4 py-2 rounded" onclick="clearDateFilters()">Clear</button>
-              <button type="button" onclick="loadCurrentMonth()" class="bg-gray-600 text-white px-4 py-2 rounded flex items-center gap-2"><i data-lucide="calendar" class="w-4 h-4"></i>Current month</button>
-              <button type="button" class="bg-green-600 text-white px-4 py-2 rounded flex items-center gap-2" onclick="exportMemberLedgerToPDF()"><i data-lucide="download" class="w-4 h-4"></i>Export PDF</button>
-              <button type="button" class="bg-blue-600 text-white px-4 py-2 rounded flex items-center gap-2" onclick="loadAllMemberLedger()"><i data-lucide="play" class="w-4 h-4"></i>Generate</button>
+              <button type="button" class="bg-gray-300 text-gray-700 px-4 py-2 rounded" data-act="clearDateFilters">Clear</button>
+              <button type="button" data-act="loadCurrentMonth" class="bg-gray-600 text-white px-4 py-2 rounded flex items-center gap-2"><i data-lucide="calendar" class="w-4 h-4"></i>Current month</button>
+              <button type="button" class="bg-green-600 text-white px-4 py-2 rounded flex items-center gap-2" data-act="exportMemberLedgerToPDF"><i data-lucide="download" class="w-4 h-4"></i>Export PDF</button>
+              <button type="button" class="bg-blue-600 text-white px-4 py-2 rounded flex items-center gap-2" data-act="loadAllMemberLedger"><i data-lucide="play" class="w-4 h-4"></i>Generate</button>
             </div>
           </div>
         </div>
@@ -756,7 +776,7 @@
 
           <div class="flex gap-4 mt-4">
             <button type="submit" class="bg-blue-600 text-white px-4 py-2 rounded">Submit</button>
-            <button type="button" onclick="document.getElementById('ocdaForm').reset()"
+            <button type="button" data-act="resetForm" data-args='["ocdaForm"]'
               class="bg-gray-400 text-white px-4 py-2 rounded">Cancel</button>
           </div>
         </form>
@@ -823,7 +843,7 @@
             </div>
             <div class="rc-actions">
               <button type="reset" class="bg-gray-300 text-gray-700 px-4 py-2 rounded">Clear</button>
-              <button type="button" class="bg-green-600 text-white px-4 py-2 rounded flex items-center gap-2" onclick="exportEnquiry('pdf')"><i data-lucide="download" class="w-4 h-4"></i>Export PDF</button>
+              <button type="button" class="bg-green-600 text-white px-4 py-2 rounded flex items-center gap-2" data-act="exportEnquiry" data-args='["pdf"]'><i data-lucide="download" class="w-4 h-4"></i>Export PDF</button>
               <button type="submit" class="bg-blue-600 text-white px-4 py-2 rounded flex items-center gap-2"><i data-lucide="play" class="w-4 h-4"></i>Generate</button>
             </div>
           </form>
@@ -834,10 +854,10 @@
           <div class="flex justify-between items-center mb-2">
             <strong>Enquiry Results</strong>
             <div class="space-x-2">
-              <button onclick="printEnquiry()" class="bg-gray-300 px-3 py-1 rounded">Print</button>
-              <button onclick="exportEnquiry('excel')" class="bg-green-500 px-3 py-1 text-white rounded">Export
+              <button data-act="printEnquiry" class="bg-gray-300 px-3 py-1 rounded">Print</button>
+              <button data-act="exportEnquiry" data-args='["excel"]' class="bg-green-500 px-3 py-1 text-white rounded">Export
                 Excel</button>
-              <button onclick="exportEnquiry('pdf')" class="bg-red-500 px-3 py-1 text-white rounded">Export PDF</button>
+              <button data-act="exportEnquiry" data-args='["pdf"]' class="bg-red-500 px-3 py-1 text-white rounded">Export PDF</button>
             </div>
           </div>
 
@@ -866,7 +886,7 @@
           <!--  Hidden Export Table -->
           <table id="enquiryTableExport" class="hidden"></table>
 
-          <button onclick="document.getElementById('enquiryResults').classList.add('hidden')"
+          <button data-act="hide" data-args='["enquiryResults"]'
             class="mt-4 text-blue-600 underline">Cancel</button>
         </div>
       </section>
@@ -889,7 +909,7 @@
               </svg>
               <span class="hidden sm:inline">Add New Member</span>
             </button>
-            <button onclick="exportMembers('print')"
+            <button data-act="exportMembers" data-args='["print"]'
               class="bg-green-600 text-white px-3 py-2 rounded flex items-center gap-x-2 hover:bg-green-700 transition">
               <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke-width="2"
                 stroke="currentColor">
@@ -898,7 +918,7 @@
               </svg>
               <span class="hidden sm:inline">Print</span>
             </button>
-            <button onclick="exportMembers('pdf')"
+            <button data-act="exportMembers" data-args='["pdf"]'
               class="bg-red-600 text-white px-3 py-2 rounded flex items-center gap-x-2 hover:bg-red-700 transition">
               <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke-width="2"
                 stroke="currentColor">
@@ -1090,11 +1110,11 @@
 
 
         <div class="modal-actions">
-          <button id="updateMemberBtn" onclick="saveMemberChanges()"
+          <button id="updateMemberBtn" data-act="saveMemberChanges"
             class="bg-green-600 text-white px-4 py-2 rounded hidden">
             Save
           </button>
-          <button onclick="closeMemberDetails()" class="bg-gray-500 text-white px-4 py-2 rounded">
+          <button data-act="closeMemberDetails" class="bg-gray-500 text-white px-4 py-2 rounded">
             Close
           </button>
         </div>
@@ -1272,7 +1292,7 @@
             <textarea id="contactUsContent" rows="10" class="w-full p-2 border rounded text-sm font-mono"
               placeholder="Enter contact details, addresses, phone numbers, emails..."></textarea>
           </div>
-          <button id="saveContactUsBtn" onclick="saveContactUs()"
+          <button id="saveContactUsBtn" data-act="saveContactUs"
             class="bg-blue-600 text-white px-4 py-2 rounded text-sm">Save Changes</button>
           <p id="contactUsStatus" class="text-sm hidden"></p>
         </div>
@@ -1304,7 +1324,7 @@
             <textarea id="newFaqAnswer" rows="4" class="w-full p-2 border rounded text-sm"
               placeholder="Enter answer..."></textarea>
           </div>
-          <button id="addFaqBtn" onclick="addFaqEntry()" class="bg-blue-600 text-white px-4 py-2 rounded text-sm">Add FAQ Entry</button>
+          <button id="addFaqBtn" data-act="addFaqEntry" class="bg-blue-600 text-white px-4 py-2 rounded text-sm">Add FAQ Entry</button>
         </div>
             </div>
           </div>
@@ -1336,7 +1356,7 @@
           </div>
 
           <div class="text-right">
-            <button id="updatePhoneNumberBtn" onclick="savePhoneNumber(event)"
+            <button id="updatePhoneNumberBtn" data-act="savePhoneNumber" data-args='["@event"]'
               class="bg-blue-600 hover:bg-blue-700 text-white px-6 py-2 rounded transition duration-300">
               Save
             </button>
@@ -1365,7 +1385,7 @@
           </div>
 
           <div class="text-right">
-            <button id="mergePhoneNumberBtn" onclick="mergePhoneNumber(event)"
+            <button id="mergePhoneNumberBtn" data-act="mergePhoneNumber" data-args='["@event"]'
               class="bg-green-600 hover:bg-green-700 text-white px-6 py-2 rounded transition duration-300">
               Save
             </button>
@@ -1403,51 +1423,34 @@
     </tbody>
   </table>
   <script src="/script/theme.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.29/jspdf.plugin.autotable.min.js"></script>
-  <script src="https://unpkg.com/lucide@0.344.0/dist/umd/lucide.min.js"></script>
-  <script>
-    lucide.createIcons();
-  </script>
+  <script src="/script/admin-security.js"></script>
+  <script src="/vendor/xlsx.full.min.js"></script>
+  <script src="/vendor/jspdf.umd.min.js"></script>
+  <script src="/vendor/jspdf.plugin.autotable.min.js"></script>
+  <script src="/vendor/lucide.min.js"></script>
   <!-- Reusable Alert Modal -->
   <div id="appModal" class="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-[9999] hidden" role="dialog" aria-modal="true" aria-labelledby="appModalTitle">
     <div class="modal-panel bg-white rounded-lg shadow-xl w-full max-w-sm mx-4 overflow-hidden">
       <div id="appModalHeader" class="px-5 py-3 flex items-center justify-between">
         <h3 id="appModalTitle" class="font-semibold text-base"></h3>
-        <button onclick="closeModal()" class="text-gray-400 hover:text-gray-600 text-xl leading-none">&times;</button>
+        <button data-act="closeModal" class="text-gray-400 hover:text-gray-600 text-xl leading-none">&times;</button>
       </div>
       <div class="px-5 py-4">
         <p id="appModalMessage" class="text-sm text-gray-700"></p>
       </div>
       <div class="px-5 pb-4 flex justify-end gap-2">
-        <button id="appModalCancel" onclick="closeModal()"
+        <button id="appModalCancel" data-act="closeModal"
           class="hidden px-4 py-2 bg-gray-200 text-gray-700 rounded text-sm hover:bg-gray-300">Cancel</button>
-        <button id="appModalConfirm" onclick="closeModal()" class="px-4 py-2 rounded text-sm text-white">OK</button>
+        <button id="appModalConfirm" data-act="closeModal" class="px-4 py-2 rounded text-sm text-white">OK</button>
       </div>
     </div>
   </div>
 
-</body>
-<script>
-  document.getElementById("adminNameLabel").textContent = localStorage.getItem("adminName") || "Administrator";
-  // Keep the sidebar highlight in step when moving between reports and other sections
-  document.querySelectorAll(".tab-sub-button").forEach(function (b) {
-    b.addEventListener("click", function () {
-      document.querySelectorAll(".tab-button.active-tab").forEach(function (x) { x.classList.remove("active-tab"); });
-      document.getElementById("receiptTabBtn").classList.add("active-tab");
-    });
-  });
-  document.querySelectorAll(".tab-button").forEach(function (b) {
-    b.addEventListener("click", function () {
-      document.getElementById("receiptTabBtn").classList.remove("active-tab");
-      document.querySelectorAll(".tab-sub-button.bg-gray-200").forEach(function (x) { x.classList.remove("bg-gray-200"); });
-    });
-  });
-</script>
+<script src="/script/admin-page.js"></script>
 <script src="/script/pdf-export.js"></script>
 <script src="/script/admin-dashboard.js"></script>
 <script src="/script/admin-ui.js"></script>
+<script src="/script/admin-audit.js"></script>
   <script src="/script/report-codes.js"></script>
   <script src="/script/paginate.js"></script>
 

@@ -419,3 +419,20 @@ body.admin-ui .admin-topbar .theme-icon-btn { border-radius: 50%; }
 body.admin-ui .theme-icon-btn:hover { border-color: var(--harvest); }
 body.admin-ui .i-sun, [data-theme="dark"] body.admin-ui .i-moon { display: none; }
 [data-theme="dark"] body.admin-ui .i-sun { display: block; }
+
+/* ---------- Lock screen and My security ---------- */
+body.admin-ui .admin-nav .admin-theme + .admin-theme { margin-top: 8px; }
+body.admin-ui .admin-nav .admin-theme > i, body.admin-ui .admin-nav .admin-theme > .lucide { display: inline-block; flex: none; width: 18px; height: 18px; }
+.sec-lock { position: fixed; inset: 0; z-index: 2147483000; display: grid; place-items: center; padding: 16px; overflow: auto; background: var(--paper, #0f2233); }
+.sec-lock.sec-see { background: rgba(0, 0, 0, .55); }
+.sec-card { width: 100%; max-width: 420px; padding: 24px; border-radius: 12px; background: var(--surface, #fff); color: var(--ink, #111); border: 1px solid var(--line, #ccc); }
+.sec-card form { margin-bottom: 20px; }
+.sec-card h2 { font-size: 1.2rem; font-weight: 600; margin-bottom: 8px; }
+.sec-field { display: block; margin-top: 12px; font-size: .9rem; }
+.sec-field input { margin-top: 4px; }
+.sec-msg { min-height: 1.3em; margin: 8px 0; font-size: .9rem; color: var(--danger-ink, #b91c1c); }
+.sec-hint { font-size: .85rem; color: var(--muted, #555); margin-top: 6px; }
+.sec-go { width: 100%; padding: 10px; border-radius: 8px; background: #2563eb; color: #fff; font-weight: 600; }
+.sec-go:disabled { opacity: .6; }
+.sec-link { width: 100%; padding: 8px; margin-top: 6px; background: none; text-decoration: underline; }
+.sec-codes { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 10px; font-size: .8rem; }

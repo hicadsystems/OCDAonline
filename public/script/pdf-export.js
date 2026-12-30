@@ -318,8 +318,7 @@
 
   // ------------------------------------------------------------------ data
   async function getJSON(url) {
-    const token = localStorage.getItem("adminToken");
-    const res = await fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {}, credentials: "same-origin" });
+    const res = await fetch(url, { credentials: "same-origin" });
     let data = null;
     try { data = await res.json(); } catch (_) { /* ignore */ }
     if (!res.ok) throw new Error((data && data.message) || `Request failed (${res.status})`);

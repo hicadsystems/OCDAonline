@@ -1,246 +1,171 @@
 const express = require("express");
 const router = express.Router();
 const pool = require("../db");
-const jwt = require("jsonwebtoken");
 const { request } = require("../db-wrapper");
-const { JWT_SECRET: SECRET } = require("../lib/config");
-const { hashPassword, verifyPassword } = require("../lib/passwords");
-const { rateLimit } = require("../lib/rateLimit");
+const { hashPassword, problemWith, ADMIN_MIN, MEMBER_MIN } = require("../lib/passwords");
+const { text, normalisePhone, phoneVariants, PHONE_RE, isEmail, isPlain } = require("../lib/input");
+const sessions = require("../lib/adminSessions");
+const memberSessions = require("../lib/memberSessions");
+const mfa = require("../lib/mfa");
+const { guard } = require("../lib/access");
+const audit = require("../lib/auditTrail");
+const { clearLoginTries } = require("./adminAuth");
 
-const isSuper = (role) => String(role || "").toLowerCase() === "superadmin";
-const isViewOnly = (role) => String(role || "").toUpperCase() === "VIEWADMIN";
+// Sign-in, role and audit checks are put in front of every route by guard() at the
+// end of this file, from the list in lib/accessRules.js. req.admin is the administrator.
 
-// Reads "Bearer <token>" or a bare token.
-function readToken(req) {
-  const header = req.headers["authorization"] || "";
-  const token = header.startsWith("Bearer ") ? header.slice(7) : header;
-  return token && token !== "null" && token !== "undefined" ? token : null;
+const ROLES = ["admin", "superadmin", "VIEWADMIN"];
+const idOf = (req) => (/^\d{1,18}$/.test(req.params.id) ? req.params.id : "0");
+const isSelf = (req) => String(req.params.id) === String(req.admin.id);
+
+/** Checks the name, e-mail and role of an administrator form. */
+function adminForm(body) {
+  const fullname = text(body?.fullname), email = text(body?.email), role = body?.role;
+  if (!fullname || !email) return { problem: "Full name and email are required." };
+  if (!isPlain(fullname, 50)) return { problem: "Enter a full name of up to 50 characters, without < or >." };
+  if (!isEmail(email)) return { problem: "Enter a valid email address." };
+  if (!ROLES.includes(role)) return { problem: "Choose a role." };
+  return { fullname, email, role };
 }
 
-// Token verification middleware
-const verifyToken = (req, res, next) => {
-  const token = readToken(req);
-  if (!token) return res.status(401).json({ message: "Sign in to continue." });
-
-  jwt.verify(token, SECRET, (err, decoded) => {
-    if (err) return res.status(401).json({ message: "Your session has ended. Sign in again." });
-    req.adminId = decoded.id;
-    req.adminRole = decoded.role;
-    next();
-  });
-};
-
-const requireSuperAdmin = (req, res, next) =>
-  verifyToken(req, res, () => {
-    if (!isSuper(req.adminRole)) {
-      return res.status(403).json({ message: "Only a super administrator can manage administrators." });
-    }
-    next();
-  });
-
-// Every write to the admin API needs a valid token, and view-only admins can't write.
-// (/login, /create and /reset-adminpassword handle their own checks.)
-const OPEN_WRITES = new Set(["/login", "/create", "/reset-adminpassword"]);
-router.use((req, res, next) => {
-  if (["GET", "HEAD", "OPTIONS"].includes(req.method) || OPEN_WRITES.has(req.path)) return next();
-  verifyToken(req, res, () => {
-    if (isViewOnly(req.adminRole)) {
-      return res.status(403).json({ message: "Your account can view reports but can't make changes." });
-    }
-    next();
-  });
-});
-
-const loginLimiter = rateLimit({ max: 10 });
-
-// Create admin. The very first admin can be created without a token; after that, super admins only.
+// Create admin (the very first one is made on the server: node scripts/security.js create-admin)
 router.post("/create", async (req, res) => {
   try {
-    const countResult = await request`SELECT COUNT(*) AS count FROM admins`.run();
-    const adminCount = Number(countResult.recordset[0].count);
-
-    if (adminCount > 0) {
-      const token = readToken(req);
-      if (!token) return res.status(401).json({ message: "Sign in to continue." });
-      let decoded;
-      try {
-        decoded = jwt.verify(token, SECRET);
-      } catch (err) {
-        return res.status(401).json({ message: "Your session has ended. Sign in again." });
-      }
-      if (!isSuper(decoded.role)) {
-        return res.status(403).json({ message: "Only a super administrator can create administrators." });
-      }
-    }
-
-    const { fullname, email, password, role } = req.body || {};
-    if (!fullname || !email || !password) {
-      return res.status(400).json({ message: "Full name, email and password are required." });
-    }
-    if (String(password).length < 8) {
-      return res.status(400).json({ message: "Use at least 8 characters for an administrator password." });
-    }
-    const safeRole = ["admin", "superadmin", "VIEWADMIN"].includes(role) ? role : "admin";
-
-    const checkResult = await request`SELECT Id FROM admins WHERE email = ${email}`.run();
-    if (checkResult.recordset.length > 0) {
-      return res.status(409).json({ message: "An administrator with this email already exists." });
-    }
-
-    await request`
-      INSERT INTO admins (fullname, email, password, role, created_at)
-      VALUES (${fullname}, ${email}, ${await hashPassword(password)}, ${safeRole}, ${new Date()})
-    `.run();
-
+    const f = adminForm(req.body);
+    const problem = f.problem || problemWith(req.body.password, { min: ADMIN_MIN, who: { names: f.fullname, email: f.email } });
+    if (problem) return res.status(400).json({ message: problem });
+    const exists = await request("SELECT Id FROM admins WHERE email = @email").inputs({ email: f.email }).run();
+    if (exists.recordset.length) return res.status(409).json({ message: "An administrator with this email already exists." });
+    await request("INSERT INTO admins (fullname, email, password, role, active, created_at) VALUES (@fullname, @email, @pw, @role, 1, @now)")
+      .inputs({ ...f, pw: await hashPassword(req.body.password), now: new Date() }).run();
     res.status(201).json({ message: "Administrator created." });
   } catch (err) {
-    console.error("Create Admin Error:", err);
+    console.error("Create Admin Error:", err.message);
+    if (err.code === "ER_DUP_ENTRY") return res.status(409).json({ message: "An administrator with this name or email already exists." });
     res.status(500).json({ message: "Server error" });
   }
 });
 
-// Activate admin
-router.patch("/activate/:id", requireSuperAdmin, async (req, res) => {
+// Activate / deactivate admin
+const setActive = (active) => async (req, res) => {
   try {
-    const result = await request("UPDATE admins SET active = 1 WHERE id = @id").inputs({ id: req.params.id }).run();
+    if (!active && isSelf(req)) return res.status(400).json({ message: "You can't deactivate your own account." });
+    const result = await request("UPDATE admins SET active = @active WHERE Id = @id").inputs({ id: idOf(req), active }).run();
     if (result.rowsAffected[0] === 0) return res.status(404).json({ message: "Admin not found" });
-    res.json({ message: "Admin activated" });
+    if (!active) await sessions.endAll(idOf(req));
+    res.json({ message: active ? "Admin activated" : "Admin deactivated" });
   } catch (err) {
+    console.error("Admin status error:", err.message);
     res.status(500).json({ message: "Server error" });
   }
-});
-
-// Deactivate admin
-router.patch("/deactivate/:id", requireSuperAdmin, async (req, res) => {
-  try {
-    if (String(req.params.id) === String(req.adminId)) {
-      return res.status(400).json({ message: "You can't deactivate your own account." });
-    }
-    const result = await request("UPDATE admins SET active = 0 WHERE id = @id").inputs({ id: req.params.id }).run();
-    if (result.rowsAffected[0] === 0) return res.status(404).json({ message: "Admin not found" });
-    res.json({ message: "Admin deactivated" });
-  } catch (err) {
-    res.status(500).json({ message: "Server error" });
-  }
-});
+};
+router.patch("/activate/:id", setActive(1));
+router.patch("/deactivate/:id", setActive(0));
 
 // Delete admin
-router.delete("/delete/:id", requireSuperAdmin, async (req, res) => {
+router.delete("/delete/:id", async (req, res) => {
   try {
-    if (String(req.params.id) === String(req.adminId)) {
-      return res.status(400).json({ message: "You can't delete your own account." });
-    }
-    const result = await request("DELETE FROM admins WHERE id = @id").inputs({ id: req.params.id }).run();
+    if (isSelf(req)) return res.status(400).json({ message: "You can't delete your own account." });
+    const result = await request("DELETE FROM admins WHERE Id = @id").inputs({ id: idOf(req) }).run();
     if (result.rowsAffected[0] === 0) return res.status(404).json({ message: "Admin not found" });
+    await sessions.endAll(idOf(req));
+    await mfa.reset(idOf(req));
     res.json({ message: "Admin deleted" });
   } catch (err) {
+    console.error("Delete Admin Error:", err.message);
     res.status(500).json({ message: "Server error" });
   }
 });
 
-// Login
-router.post("/login", loginLimiter, async (req, res) => {
+// Lost phone: forget the authenticator app, so the next sign-in sets it up again
+router.post("/reset-2fa/:id", async (req, res) => {
   try {
-    const { email, password } = req.body || {};
-    if (!email || !password) return res.status(400).json({ message: "Enter your email and password." });
-
-    const result = await request("SELECT * FROM admins WHERE email = @email").inputs({ email }).run();
-    const admin = result.recordset[0];
-    const check = admin ? await verifyPassword(password, admin.password) : { ok: false };
-    if (!admin || !check.ok) {
-      return res.status(401).json({ message: "That email and password don't match an administrator account." });
-    }
-    if (admin.active === 0 || admin.active === false || admin.active === "0") {
-      return res.status(403).json({ message: "This account is deactivated. Ask a super administrator to reactivate it." });
-    }
-
-    if (check.needsUpgrade) {
-      await request("UPDATE admins SET password = @pw WHERE Id = @id")
-        .inputs({ pw: await hashPassword(password), id: admin.Id })
-        .run();
-    }
-
-    const token = jwt.sign({ id: admin.Id, role: admin.role }, SECRET, { expiresIn: "12h" });
-    res.json({
-      message: "Login successful",
-      token,
-      admin: { id: admin.Id, Id: admin.Id, fullname: admin.fullname, role: admin.role },
-    });
+    if (isSelf(req)) return res.status(400).json({ message: "Ask another super administrator to reset your own two-step sign-in." });
+    const found = await request("SELECT Id FROM admins WHERE Id = @id").inputs({ id: idOf(req) }).run();
+    if (!found.recordset.length) return res.status(404).json({ message: "Admin not found" });
+    await mfa.reset(idOf(req));
+    await sessions.endAll(idOf(req));
+    res.json({ message: "Two-step sign-in was reset. They'll set it up again when they next sign in." });
   } catch (err) {
-    console.error("Login Error:", err);
+    console.error("Reset 2FA Error:", err.message);
     res.status(500).json({ message: "Server error" });
-  }
-});
-
-const resetLimiter = rateLimit({ max: 5, message: "Too many reset attempts. Wait 15 minutes and try again." });
-
-// Administrator password reset: email + new password.
-router.post("/reset-adminpassword", resetLimiter, async (req, res) => {
-  const { email, newPassword } = req.body || {};
-  if (!email || !newPassword) {
-    return res.status(400).json({ message: "Enter your email address and a new password." });
-  }
-  if (String(newPassword).length < 8) {
-    return res.status(400).json({ message: "Use at least 8 characters for an administrator password." });
-  }
-  try {
-    const result = await request("UPDATE admins SET password = @pw WHERE email = @email")
-      .inputs({ pw: await hashPassword(newPassword), email: String(email).trim() })
-      .run();
-    if (result.rowsAffected[0] === 0) {
-      return res.status(404).json({ message: "We couldn't find an administrator with that email." });
-    }
-    res.json({ message: "Password updated." });
-  } catch (error) {
-    console.error("Reset Password Error:", error);
-    res.status(500).json({ message: "Password reset failed because of a server error." });
   }
 });
 
 // List admins
-router.get("/list", requireSuperAdmin, async (req, res) => {
+router.get("/list", async (req, res) => {
   try {
-    const result = await request("SELECT Id, fullname, email, role, active FROM admins ORDER BY fullname").run();
+    const result = await request(`
+      SELECT a.Id, a.fullname, a.email, a.role, a.active, (s.totp_secret IS NOT NULL) AS twoStep
+      FROM admins a LEFT JOIN admin_security s ON s.admin_id = a.Id ORDER BY a.fullname`).run();
     res.json(result.recordset);
   } catch (err) {
-    console.error("List Admin Error:", err);
+    console.error("List Admin Error:", err.message);
     res.status(500).json({ message: "Server error" });
   }
 });
 
 // Update admin (optional new password)
-router.put("/update/:id", requireSuperAdmin, async (req, res) => {
+router.put("/update/:id", async (req, res) => {
   try {
-    const { id } = req.params;
-    const { fullname, email, role, password } = req.body || {};
-    if (!fullname || !email) return res.status(400).json({ message: "Full name and email are required." });
-    const safeRole = ["admin", "superadmin", "VIEWADMIN"].includes(role) ? role : "admin";
-    if (String(id) === String(req.adminId) && !isSuper(safeRole)) {
-      return res.status(400).json({ message: "You can't remove your own super administrator role." });
-    }
-
+    const id = idOf(req), f = adminForm(req.body), password = req.body?.password;
+    if (f.problem) return res.status(400).json({ message: f.problem });
+    if (isSelf(req) && f.role !== "superadmin") return res.status(400).json({ message: "You can't remove your own super administrator role." });
     if (password) {
-      if (String(password).length < 8) {
-        return res.status(400).json({ message: "Use at least 8 characters for an administrator password." });
-      }
-      await request("UPDATE admins SET fullname=@fullname, email=@email, role=@role, password=@pw WHERE id=@id")
-        .inputs({ id, fullname, email, role: safeRole, pw: await hashPassword(password) })
-        .run();
-    } else {
-      await request("UPDATE admins SET fullname=@fullname, email=@email, role=@role WHERE id=@id")
-        .inputs({ id, fullname, email, role: safeRole })
-        .run();
+      if (isSelf(req)) return res.status(400).json({ message: "Change your own password under My security." });
+      const problem = problemWith(password, { min: ADMIN_MIN, who: { names: f.fullname, email: f.email } });
+      if (problem) return res.status(400).json({ message: problem });
     }
-
+    const result = await request("UPDATE admins SET fullname=@fullname, email=@email, role=@role WHERE Id=@id").inputs({ id, ...f }).run();
+    if (result.rowsAffected[0] === 0) return res.status(404).json({ message: "Admin not found" });
+    if (password) {
+      await request("UPDATE admins SET password=@pw WHERE Id=@id").inputs({ id, pw: await hashPassword(password) }).run();
+      await sessions.endAll(id);
+      clearLoginTries(id);
+    }
     res.json({ message: "Admin updated successfully" });
   } catch (err) {
-    console.error("Update Admin Error:", err);
+    console.error("Update Admin Error:", err.message);
+    if (err.code === "ER_DUP_ENTRY") return res.status(409).json({ message: "Another administrator already uses that name or email." });
     res.status(500).json({ message: "Server error" });
   }
 });
 
+// Audit trail
+router.get("/audit", async (req, res) => {
+  try {
+    const { search, from, to, page } = req.query;
+    res.json(await audit.list({ search: text(search), from: text(from), to: text(to), page: text(page) }));
+  } catch (err) {
+    console.error("Audit list error:", err.message);
+    res.status(500).json({ message: "The audit trail couldn't be read." });
+  }
+});
+router.get("/audit/verify", async (req, res) => {
+  try { res.json(await audit.verify()); } catch (err) {
+    console.error("Audit check error:", err.message);
+    res.status(500).json({ message: "The audit trail couldn't be checked." });
+  }
+});
+
+/** Checks details typed for a member. Returns a message, or null. */
+function memberProblem(b, { creating = false } = {}) {
+  for (const [k, v] of Object.entries(b || {})) {
+    if (k === "Password" || v == null) continue;
+    if (typeof v !== "string" && typeof v !== "number") return `${k} isn't valid.`;
+    if (!isPlain(String(v), 255)) return `${k} can't contain < or > and must be under 255 characters.`;
+  }
+  const phone = b?.PhoneNumber;
+  if ((creating || phone !== undefined) && !/^\+?[\d\s-]{6,20}$/.test(text(phone))) return "Enter a valid phone number.";
+  if (text(b?.email) && !isEmail(text(b.email))) return "Enter a valid email address.";
+  if (text(b?.Password)) {
+    return problemWith(text(b.Password), { min: MEMBER_MIN, who: { phone, surname: b.Surname, names: b.othernames, dob: b.DOB, email: b.email } });
+  }
+  return creating ? "Enter a password for the member." : null;
+}
+
 // Dashboard Data
-router.get("/dashboard", verifyToken, async (req, res) => {
+router.get("/dashboard", async (req, res) => {
   try {
     const [ledger, summary, expenses, std] = await Promise.all([
       request(
@@ -268,7 +193,7 @@ router.get("/dashboard", verifyToken, async (req, res) => {
 });
 
 // GET /admin/memberledgerfor reports
-router.get("/memberledger", verifyToken, async (req, res) => {
+router.get("/memberledger", async (req, res) => {
   try {
     const result = await request(`
       SELECT 
@@ -291,7 +216,7 @@ router.get("/memberledger", verifyToken, async (req, res) => {
 });
 
 //for screen D
-router.get("/member-recordledger", verifyToken, async (req, res) => {
+router.get("/member-recordledger", async (req, res) => {
   const { from, to } = req.query;
 
   if (!from || !to) {
@@ -337,7 +262,7 @@ router.get("/member-recordledger", verifyToken, async (req, res) => {
 });
 
 // GET /admin/monthlysummary
-router.get("/monthlysummary", verifyToken, async (req, res) => {
+router.get("/monthlysummary", async (req, res) => {
   try {
     const result = await request(
       "SELECT period, openbalance, Debitbalance, Creditbalance, Netbalance FROM monthlysummary ORDER BY period DESC",
@@ -350,7 +275,7 @@ router.get("/monthlysummary", verifyToken, async (req, res) => {
 });
 
 // GET /admin/ocdaexpenses
-router.get("/ocdaexpenses", verifyToken, async (req, res) => {
+router.get("/ocdaexpenses", async (req, res) => {
   try {
     const result = await request(
       "SELECT docdate, project, remarks, voucher, amount FROM ocdaexpenses",
@@ -363,7 +288,7 @@ router.get("/ocdaexpenses", verifyToken, async (req, res) => {
 });
 
 // GET /admin/stdxpenses
-router.get("/stdxpenses", verifyToken, async (req, res) => {
+router.get("/stdxpenses", async (req, res) => {
   try {
     const result = await request(
       "SELECT expscode, expsdesc FROM stdxpenses",
@@ -376,7 +301,7 @@ router.get("/stdxpenses", verifyToken, async (req, res) => {
 });
 
 // GET /admin/incomeclassifications
-router.get("/incomeclass", verifyToken, async (req, res) => {
+router.get("/incomeclass", async (req, res) => {
   try {
     const result = await request(
       "SELECT incomecode, incomedesc FROM incomeclassification",
@@ -389,8 +314,10 @@ router.get("/incomeclass", verifyToken, async (req, res) => {
 });
 
 // create new member
-router.post("/createmember", verifyToken, async (req, res) => {
+router.post("/createmember", async (req, res) => {
   try {
+    const problem = memberProblem(req.body, { creating: true });
+    if (problem) return res.status(400).json({ message: problem });
     const {
       PhoneNumber,
       phoneno2,
@@ -412,11 +339,11 @@ router.post("/createmember", verifyToken, async (req, res) => {
     } = req.body;
 
     // Helper function to convert empty strings to null
-    const clean = (val) => (val?.trim() === "" ? null : val);
+    const clean = (val) => (val == null || text(val) === "" ? null : text(val));
 
     // Prepare the inputs object with cleaned values
     const memberInputs = {
-      PhoneNumber: clean(PhoneNumber),
+      PhoneNumber: normalisePhone(PhoneNumber),
       phoneno2: clean(phoneno2),
       email: clean(email),
       Password: clean(Password) ? await hashPassword(clean(Password)) : null,
@@ -429,12 +356,12 @@ router.post("/createmember", verifyToken, async (req, res) => {
       Ward: clean(Ward),
       State: clean(State),
       Town: clean(Town),
-      DOB: DOB,
+      DOB: clean(DOB),
       Qualifications: clean(Qualifications),
       Profession: clean(Profession),
-      exitdate: exitdate || "",
+      exitdate: clean(exitdate),
       CreatedAt: new Date(),
-      createdby: req.adminId,
+      createdby: req.admin.id,
     };
 
     await request(`
@@ -469,10 +396,11 @@ router.post("/createmember", verifyToken, async (req, res) => {
 });
 
 // Gemerate Monthly Summary
-router.post('/generate-summary', verifyToken, async (req, res) => {
+router.post('/generate-summary', async (req, res) => {
   try {
     const { year, month } = req.body;
-    const paddedMonth = month.padStart(2, '0');
+    const paddedMonth = text(month).padStart(2, '0');
+    if (!/^\d{4}$/.test(text(year)) || !/^(0[1-9]|1[0-2])$/.test(paddedMonth)) return res.status(400).json({ message: 'Choose a month and a year.' });
     const period = `${year}${paddedMonth}`; // e.g., 202407
 
     // Prevent summaries for current or future months
@@ -578,7 +506,7 @@ router.post('/generate-summary', verifyToken, async (req, res) => {
 });
 
 //show list of members
-router.get("/members", verifyToken, async (req, res) => {
+router.get("/members", async (req, res) => {
   try {
     const result = await request(`
         SELECT 
@@ -595,7 +523,7 @@ router.get("/members", verifyToken, async (req, res) => {
 });
 
 // Delete members
-router.delete("/member/:phone", verifyToken, async (req, res) => {
+router.delete("/member/:phone", async (req, res) => {
   try {
     const PhoneNumber = req.params.phone;
 
@@ -617,7 +545,7 @@ router.delete("/member/:phone", verifyToken, async (req, res) => {
 });
 
 // GET single member
-router.get("/member/:phone", verifyToken, async (req, res) => {
+router.get("/member/:phone", async (req, res) => {
   try {
     const PhoneNumber = req.params.phone;
     const result = await request(
@@ -637,9 +565,11 @@ router.get("/member/:phone", verifyToken, async (req, res) => {
 });
 
 // PUT update member
-router.put("/member/:phone", verifyToken, async (req, res) => {
+router.put("/member/:phone", async (req, res) => {
   try {
     const { phone: oldPhoneNumber } = req.params; // Get phone from URL parameter
+    const problem = memberProblem(req.body);
+    if (problem) return res.status(400).json({ message: problem });
 
     // 1. Get the existing member
     // Corrected usage: .run() is a method, not a property
@@ -725,6 +655,8 @@ router.put("/member/:phone", verifyToken, async (req, res) => {
     await request(updateQuery)
       .inputs(updatedInputs) // Pass the merged inputs
       .run();
+    // A new password signs the member out everywhere
+    if (updatedInputs.Password !== existingMember.Password) await memberSessions.passwordChanged(existingMember.Id);
 
     res.json({ message: "Member updated successfully." });
   } catch (err) {
@@ -734,7 +666,7 @@ router.put("/member/:phone", verifyToken, async (req, res) => {
 });
 
 // POST: Add Ledger Entry
-router.post("/ledger-entry/:phoneno", verifyToken, async (req, res) => {
+router.post("/ledger-entry/:phoneno", async (req, res) => {
   const { phoneno } = req.params;
   const { transdate, amount, remark, comment } = req.body;
 
@@ -757,7 +689,7 @@ router.post("/ledger-entry/:phoneno", verifyToken, async (req, res) => {
     // If member exists, proceed with ledger entry
     await request(`INSERT INTO memberledger(phoneno, transdate, amount, remark, paydate, created_by, comment)
       VALUES (@phoneno, @transdate, @amount, @remark, CURRENT_DATE, @created_by, @comment)`)
-      .inputs({ phoneno, transdate, amount, remark, created_by: req.adminId, comment: comment || '' })
+      .inputs({ phoneno, transdate, amount, remark, created_by: req.admin.id, comment: comment || '' })
       .run();
 
     res.status(200).json({ message: "Ledger entry recorded successfully" });
@@ -768,7 +700,7 @@ router.post("/ledger-entry/:phoneno", verifyToken, async (req, res) => {
 });
 
 // PUT: Edit Ledger Entry
-router.put("/ledger-entry/:id", verifyToken, async (req, res) => {
+router.put("/ledger-entry/:id", async (req, res) => {
   const { id } = req.params;
   const { transdate, amount, remark } = req.body;
 
@@ -797,7 +729,7 @@ router.put("/ledger-entry/:id", verifyToken, async (req, res) => {
 });
 
 // DELETE: Delete Ledger Entry
-router.delete("/ledger-entry/:id", verifyToken, async (req, res) => {
+router.delete("/ledger-entry/:id", async (req, res) => {
   const { id } = req.params;
 
   try {
@@ -817,7 +749,7 @@ router.delete("/ledger-entry/:id", verifyToken, async (req, res) => {
 });
 
 // GET all ledger entries for a member (for receipts management screen)
-router.get("/ledger-entries/:phoneno", verifyToken, async (req, res) => {
+router.get("/ledger-entries/:phoneno", async (req, res) => {
   const { phoneno } = req.params;
   try {
     const result = await request(`
@@ -836,30 +768,8 @@ router.get("/ledger-entries/:phoneno", verifyToken, async (req, res) => {
   }
 });
 
-// GET: Ledger Entries
-router.get("/api/ledger-entry/:phoneno", verifyToken, async (req, res) => {
-  const { phoneno } = req.params;
-  try {
-    const result = await request(`SELECT 
-              amount, 
-              FORMAT(transdate, 'yyyy-MM-dd') AS transdate,
-              amount, 
-              remark, 
-              FORMAT(paydate, 'yyyy-MM-dd') AS paydate
-            FROM memberledger
-            WHERE phoneno = @phoneno 
-            ORDER BY transdate DESC`)
-      .inputs({ phoneno })
-      .run();
-    res.send(result.recordset);
-  } catch (err) {
-    console.error(err);
-    res.status(500).send({ error: "Could not fetch ledger entries" });
-  }
-});
-
 // Add Expense
-router.post("/ocdaexpenses", verifyToken, async (req, res) => {
+router.post("/ocdaexpenses", async (req, res) => {
   try {
     const { docdate, project, amount, remarks, voucher } = req.body;
 
@@ -877,7 +787,7 @@ router.post("/ocdaexpenses", verifyToken, async (req, res) => {
         remarks,
         amount,
         voucher,
-        created_by: req.adminId,
+        created_by: req.admin.id,
       })
       .run();
 
@@ -893,7 +803,7 @@ router.post("/ocdaexpenses", verifyToken, async (req, res) => {
 });
 
 // GET: Populate dropdowns
-router.get("/enquiry/options", verifyToken, async (req, res) => {
+router.get("/enquiry/options", async (req, res) => {
   try {
     // Use the 'request' from your db-wrapper
     const [membersResult, wardsResult, quartersResult] = await Promise.all([
@@ -918,14 +828,6 @@ router.get("/enquiry/options", verifyToken, async (req, res) => {
     res.status(500).json({ message: "Failed to load options" });
   }
 });
-
-// Helper to apply optional date filters
-const whereDate = (dateField, start, end) => {
-  const clauses = [];
-  if (start) clauses.push(`${dateField} >= '${start}'`);
-  if (end) clauses.push(`${dateField} <= '${end}'`);
-  return clauses.length ? " AND " + clauses.join(" AND ") : "";
-};
 
 /**
  * Helper function to build date filter clauses and add parameters to inputs.
@@ -952,7 +854,7 @@ function buildDateFilter(dateColumn, start, end, inputs) {
 }
 
 // Main Enquiry Endpoint
-router.get("/enquiry", verifyToken, async (req, res) => {
+router.get("/enquiry", async (req, res) => {
   const { type, param = "ALL", mode = "summary", start, end } = req.query;
 
   let summary = [];
@@ -1108,13 +1010,7 @@ router.get("/enquiry", verifyToken, async (req, res) => {
         // Single ward
         inputs.param = param; // Add param to inputs
 
-        const memberListQuery = `SELECT PhoneNumber FROM members WHERE Ward = @param`;
-        const memberList = await request(memberListQuery).inputs(inputs).run();
-        const phones = memberList.recordset.map((m) => `'${m.PhoneNumber}'`); // Keep single quotes for IN clause
-
-        const phoneFilter = phones.length
-          ? `l.phoneno IN (${phones.join(",")})`
-          : "1=0";
+        const phoneFilter = "l.phoneno IN (SELECT PhoneNumber FROM members WHERE Ward = @param)";
         const transFilter = `WHERE ${phoneFilter}${dateFilter}`; // dateFilter already starts with AND if present
 
         const summaryQuery = `
@@ -1217,34 +1113,18 @@ router.get("/enquiry", verifyToken, async (req, res) => {
         const wardsResult = await request(wardsQuery).inputs(inputs).run();
         const wards = wardsResult.recordset.map((w) => w.Ward);
 
-        const phonesQuery = `SELECT PhoneNumber, Ward FROM members WHERE Quarters = @param`;
-        const phonesResult = await request(phonesQuery).inputs(inputs).run();
-        const phonesByWard = phonesResult.recordset.reduce((acc, row) => {
-          acc[row.Ward] = acc[row.Ward] || [];
-          acc[row.Ward].push(`'${row.PhoneNumber}'`);
-          return acc;
-        }, {});
-
-        const allPhones = Object.values(phonesByWard).flat().join(",");
-        const phoneFilter = allPhones.length
-          ? `phoneno IN (${allPhones})`
-          : "1=0";
-
         const summaryQuery = `
                     SELECT 
                         @param AS Quarter, 
-                        SUM(amount) AS total
-                    FROM memberledger
-                    WHERE ${phoneFilter}${dateFilter}
+                        SUM(l.amount) AS total
+                    FROM memberledger l
+                    WHERE l.phoneno IN (SELECT PhoneNumber FROM members WHERE Quarters = @param)${dateFilter}
                 `;
         summary = (await request(summaryQuery).inputs(inputs).run()).recordset;
 
         if (mode === "detail") {
           const wardsData = [];
           for (const ward of wards) {
-            const phones = phonesByWard[ward] || [];
-            if (phones.length === 0) continue;
-
             // Get all transactions for this ward
             const membersQuery = `
                             SELECT 
@@ -1255,12 +1135,10 @@ router.get("/enquiry", verifyToken, async (req, res) => {
                                 l.remark
                             FROM memberledger l
                             LEFT JOIN members m ON l.phoneno = m.PhoneNumber
-                            WHERE l.phoneno IN (${phones.join(",")})${dateFilter}
+                            WHERE m.Quarters = @param AND m.Ward <=> @ward${dateFilter}
                             ORDER BY l.phoneno, l.transdate DESC
                         `;
-            // Note: no specific @param for this query, as phones are directly inserted
-            // but buildDateFilter adds its own date params.
-            const nestedInputs = { ...inputs }; // Clone for nested scope
+            const nestedInputs = { ...inputs, ward };
             const members = (
               await request(membersQuery).inputs(nestedInputs).run()
             ).recordset;
@@ -1323,7 +1201,7 @@ router.get("/static/:type", async (req, res) => {
     states: { table: "state", columns: ["statename", "statecode"] },
   };
 
-  const config = tableMap[type];
+  const config = Object.hasOwn(tableMap, type) ? tableMap[type] : null;
   if (!config) return res.status(400).json({ error: "Invalid type" });
 
   // Build the query string directly (since table/column names can't be parameterized)
@@ -1373,7 +1251,7 @@ const tableMap = {
 
 router.post("/static/:type", async (req, res) => {
   const { type } = req.params;
-  const config = tableMap[type];
+  const config = Object.hasOwn(tableMap, type) ? tableMap[type] : null;
   if (!config) return res.status(400).json({ error: "Invalid type" });
 
   try {
@@ -1402,14 +1280,14 @@ router.post("/static/:type", async (req, res) => {
     console.error(`Insert error (${type}):`, err);
     res
       .status(500)
-      .json({ error: `Failed to insert into ${type}`, details: err.message });
+      .json({ error: `Failed to insert into ${type}` });
   }
 });
 
 // --- PUT ---
 router.put("/static/:type", async (req, res) => {
   const { type } = req.params;
-  const config = tableMap[type];
+  const config = Object.hasOwn(tableMap, type) ? tableMap[type] : null;
   if (!config) return res.status(400).json({ error: "Invalid type" });
 
   try {
@@ -1463,14 +1341,14 @@ router.put("/static/:type", async (req, res) => {
     console.error(`Update error (${type}):`, err);
     res
       .status(500)
-      .json({ error: `Failed to update ${type}`, details: err.message });
+      .json({ error: `Failed to update ${type}` });
   }
 });
 
 // --- DELETE ---
 router.delete("/static/:type", async (req, res) => {
   const { type } = req.params;
-  const config = tableMap[type];
+  const config = Object.hasOwn(tableMap, type) ? tableMap[type] : null;
   if (!config) return res.status(400).json({ error: "Invalid type" });
 
   try {
@@ -1515,21 +1393,11 @@ router.delete("/static/:type", async (req, res) => {
     console.error(`Delete error (${type}):`, err);
     res
       .status(500)
-      .json({ error: `Failed to delete from ${type}`, details: err.message });
+      .json({ error: `Failed to delete from ${type}` });
   }
 });
 
 //Standard Expenses
-// GET all
-router.get("/stdxpenses", async (req, res) => {
-  try {
-    const result = await request` expscode, expsdesc FROM stdxpenses`.run();
-    res.json(result.recordset);
-  } catch (err) {
-    res.status(500).json({ error: "Failed to fetch" });
-  }
-});
-
 // POST
 router.post("/stdxpenses", async (req, res) => {
   const { expscode, expsdesc } = req.body;
@@ -1553,7 +1421,7 @@ router.post("/stdxpenses", async (req, res) => {
     console.error("Insert StdExpense Error:", err);
     res
       .status(500)
-      .json({ error: "Failed to insert stdxpense", details: err.message });
+      .json({ error: "Failed to insert stdxpense" });
   }
 });
 
@@ -1586,7 +1454,7 @@ router.put("/stdxpenses", async (req, res) => {
     console.error("Update StdExpense Error:", err);
     res
       .status(500)
-      .json({ error: "Failed to update stdxpense", details: err.message });
+      .json({ error: "Failed to update stdxpense" });
   }
 });
 
@@ -1615,7 +1483,7 @@ router.delete("/stdxpenses", async (req, res) => {
     console.error("Delete StdExpense Error:", err);
     res
       .status(500)
-      .json({ error: "Failed to delete stdxpense", details: err.message });
+      .json({ error: "Failed to delete stdxpense" });
   }
 });
 
@@ -1640,7 +1508,7 @@ router.post("/incomeclass", async (req, res) => {
     res.json({ success: true, message: "Income classification added." });
   } catch (err) {
     console.error("Insert Error:", err);
-    res.status(500).json({ error: "Insert failed", details: err.message });
+    res.status(500).json({ error: "Insert failed" });
   }
 });
 
@@ -1673,7 +1541,7 @@ router.put("/incomeclass", async (req, res) => {
     res.json({ success: true, message: "Income classification updated." });
   } catch (err) {
     console.error("Update Error:", err);
-    res.status(500).json({ error: "Update failed", details: err.message });
+    res.status(500).json({ error: "Update failed" });
   }
 });
 
@@ -1702,12 +1570,12 @@ router.delete("/incomeclass", async (req, res) => {
     res.json({ success: true, message: "Income classification deleted." });
   } catch (err) {
     console.error("Delete Error:", err);
-    res.status(500).json({ error: "Delete failed", details: err.message });
+    res.status(500).json({ error: "Delete failed" });
   }
 });
 
 // ===== OCDA Expenses Analysis
-router.get("/ocda-expenses-analysis", verifyToken, async (req, res) => {
+router.get("/ocda-expenses-analysis", async (req, res) => {
   try {
     const { start, end, code = "ALL", mode = "summary" } = req.query;
 
@@ -1763,14 +1631,11 @@ router.get("/ocda-expenses-analysis", verifyToken, async (req, res) => {
 });
 
 // ===== OCDA Income Analysis
-router.get("/ocda-income-analysis", verifyToken, async (req, res) => {
+router.get("/ocda-income-analysis", async (req, res) => {
   try {
     const { start, end, code = "ALL", mode = "summary" } = req.query;
     const whereConditions = [];
     const params = {};
-
-    console.log("--- Debugging Parameter Issues (Admin.js) ---");
-    console.log("1. Original code from req.query:", code);
 
     let decodedCode = code;
     if (code !== "ALL") {
@@ -1781,7 +1646,6 @@ router.get("/ocda-income-analysis", verifyToken, async (req, res) => {
         decodedCode = code;
       }
     }
-    console.log("2. Decoded code (before adding wildcards):", decodedCode);
 
     if (start) {
       whereConditions.push(`ml.transdate >= @start`);
@@ -1800,9 +1664,6 @@ router.get("/ocda-income-analysis", verifyToken, async (req, res) => {
       ? `WHERE ${whereConditions.join(" AND ")}`
       : "";
 
-    console.log("3. Final params object sent to db-wrapper:", params);
-    console.log("--- End Debugging Parameter Issues (Admin.js) ---");
-
     let result;
 
     if (mode === "summary") {
@@ -1818,9 +1679,6 @@ router.get("/ocda-income-analysis", verifyToken, async (req, res) => {
         GROUP BY ml.remark, ic.incomecode
         ORDER BY ic.incomecode
       `;
-
-      console.log("Summary Query being sent:", query);
-      console.log("Summary Params object being sent:", params);
 
       // Pass the 'params' object to .inputs()
       result = await request(query).inputs(params).run();
@@ -1839,9 +1697,6 @@ router.get("/ocda-income-analysis", verifyToken, async (req, res) => {
         LEFT JOIN members m ON ml.phoneno = m.PhoneNumber
         ${whereClause}
         ORDER BY ml.remark, ml.transdate`;
-
-      console.log("Details Query being sent:", query);
-      console.log("Details Params object being sent:", params);
 
       // Pass the 'params' object to .inputs()
       const queryResult = await request(query).inputs(params).run();
@@ -1873,13 +1728,12 @@ router.get("/ocda-income-analysis", verifyToken, async (req, res) => {
       .status(500)
       .json({
         message: "Server error",
-        details: err.sqlMessage || err.message,
       });
   }
 });
 
 // GET /admin/members-summary
-router.get("/members-summary", verifyToken, async (req, res) => {
+router.get("/members-summary", async (req, res) => {
   try {
     const result = await request(`
       SELECT Quarters, Ward
@@ -1938,9 +1792,9 @@ router.get("/members-summary", verifyToken, async (req, res) => {
 });
 
 // POST: Create notice/event
-router.post("/notices", verifyToken, async (req, res) => {
+router.post("/notices", async (req, res) => {
   const { title, content, type } = req.body;
-  const created_by = req.adminId;
+  const created_by = req.admin.id;
 
   if (!title || !content || !type) {
     return res.status(400).json({ message: "All fields are required." });
@@ -1963,7 +1817,7 @@ router.post("/notices", verifyToken, async (req, res) => {
     console.error("Error posting notice:", err);
     res
       .status(500)
-      .json({ message: "Failed to post notice/event", error: err.message });
+      .json({ message: "Failed to post notice/event" });
   }
 });
 
@@ -1979,7 +1833,7 @@ router.get("/notices", async (req, res) => {
 });
 
 //Edit Notice/Event
-router.put("/notices/:id", verifyToken, async (req, res) => {
+router.put("/notices/:id", async (req, res) => {
   const { id } = req.params;
   const { title, content, type } = req.body;
 
@@ -2008,7 +1862,7 @@ router.put("/notices/:id", verifyToken, async (req, res) => {
 });
 
 //delete Notice/Event
-router.delete("/notices/:id", verifyToken, async (req, res) => {
+router.delete("/notices/:id", async (req, res) => {
   try {
     const { id } = req.params;
     const result = await request`DELETE FROM notices WHERE id = @id AND type IN ('notice', 'event')`
@@ -2027,13 +1881,17 @@ router.delete("/notices/:id", verifyToken, async (req, res) => {
 });
 
 //Change PhoneNumber
-router.put("/change-phone", verifyToken, async (req, res) => {
-  const { oldPhone, newPhone } = req.body;
+router.put("/change-phone", async (req, res) => {
+  const oldPhone = text(req.body?.oldPhone), newPhone = normalisePhone(req.body?.newPhone);
 
   if (!oldPhone || !newPhone) {
     return res
       .status(400)
       .json({ message: "Both old and new phone numbers are required." });
+  }
+
+  if (!PHONE_RE.test(newPhone)) {
+    return res.status(400).json({ message: "Enter the new number as a Nigerian mobile number, e.g. 08012345678." });
   }
 
   // Initialize an empty connection variable for the transaction
@@ -2053,9 +1911,9 @@ router.put("/change-phone", verifyToken, async (req, res) => {
 
     // --- Step 2: Check if new phone already exists (using db-wrapper) ---
     const newCheck = await request(`
-            SELECT 1 FROM members WHERE PhoneNumber = @newPhone
+            SELECT 1 FROM members WHERE PhoneNumber IN (@a, @b, @c) AND PhoneNumber <> @oldPhone
         `)
-      .inputs({ newPhone })
+      .inputs({ a: phoneVariants(newPhone)[0], b: phoneVariants(newPhone)[1], c: phoneVariants(newPhone)[2], oldPhone })
       .run();
 
     if (newCheck.recordset.length > 0) {
@@ -2099,6 +1957,7 @@ router.put("/change-phone", verifyToken, async (req, res) => {
       // Ensure the connection is released back to the pool
       if (connection) {
         connection.release();
+        connection = null;
       }
     }
   } catch (err) {
@@ -2112,8 +1971,8 @@ router.put("/change-phone", verifyToken, async (req, res) => {
 });
 
 //Merge PhoneNumber
-router.put("/merge-phone", verifyToken, async (req, res) => {
-  const { firstPhone, secondPhone } = req.body;
+router.put("/merge-phone", async (req, res) => {
+  const firstPhone = text(req.body?.firstPhone), secondPhone = text(req.body?.secondPhone);
 
   if (!firstPhone || !secondPhone || firstPhone === secondPhone) {
     return res
@@ -2169,6 +2028,7 @@ router.put("/merge-phone", verifyToken, async (req, res) => {
         .json({ message: "Transaction failed. Changes rolled back." });
     } finally {
       if (connection) connection.release();
+      connection = null;
     }
   } catch (err) {
     console.error("Merge Phone Server Error:", err);
@@ -2196,7 +2056,7 @@ router.get("/contactus", async (req, res) => {
 });
 
 // POST: Admin - save/update contact us content
-router.post("/contactus", verifyToken, async (req, res) => {
+router.post("/contactus", async (req, res) => {
   const { title, content } = req.body;
   if (!title || !content) {
     return res.status(400).json({ message: "Title and content are required" });
@@ -2208,7 +2068,7 @@ router.post("/contactus", verifyToken, async (req, res) => {
       INSERT INTO notices (title, content, type, created_by)
       VALUES (@title, @content, 'contact', @created_by)
     `)
-      .inputs({ title, content, created_by: req.adminId })
+      .inputs({ title, content, created_by: req.admin.id })
       .run();
     res.json({ message: "Contact Us content updated successfully" });
   } catch (err) {
@@ -2235,7 +2095,7 @@ router.get("/faq", async (req, res) => {
 });
 
 // POST: Admin - add FAQ entry
-router.post("/faq", verifyToken, async (req, res) => {
+router.post("/faq", async (req, res) => {
   const { question, answer } = req.body;
   if (!question || !answer) {
     return res.status(400).json({ message: "Question and answer are required" });
@@ -2245,7 +2105,7 @@ router.post("/faq", verifyToken, async (req, res) => {
       INSERT INTO notices (title, content, type, created_by)
       VALUES (@question, @answer, 'faq', @created_by)
     `)
-      .inputs({ question, answer, created_by: req.adminId })
+      .inputs({ question, answer, created_by: req.admin.id })
       .run();
     res.json({ message: "FAQ entry added successfully" });
   } catch (err) {
@@ -2255,7 +2115,7 @@ router.post("/faq", verifyToken, async (req, res) => {
 });
 
 // PUT: Admin - edit FAQ entry
-router.put("/faq/:id", verifyToken, async (req, res) => {
+router.put("/faq/:id", async (req, res) => {
   const { id } = req.params;
   const { question, answer } = req.body;
   if (!question || !answer) {
@@ -2279,7 +2139,7 @@ router.put("/faq/:id", verifyToken, async (req, res) => {
 });
 
 // DELETE: Admin - delete FAQ entry
-router.delete("/faq/:id", verifyToken, async (req, res) => {
+router.delete("/faq/:id", async (req, res) => {
   const { id } = req.params;
   try {
     const result = await request(`DELETE FROM notices WHERE id = @id AND type = 'faq'`)
@@ -2296,7 +2156,7 @@ router.delete("/faq/:id", verifyToken, async (req, res) => {
 });
 
 // ===== FINAL ACCOUNT REPORT (Item 4) =====
-router.get("/final-account", verifyToken, async (req, res) => {
+router.get("/final-account", async (req, res) => {
   const { from, to } = req.query;
 
   if (!from || !to) {
@@ -2363,34 +2223,8 @@ router.get("/final-account", verifyToken, async (req, res) => {
   }
 });
 
-// ===== VIEWADMIN AUTH MIDDLEWARE (Item 1) =====
-const verifyViewAdmin = (req, res, next) => {
-  const bearerHeader = req.headers["authorization"];
-  if (!bearerHeader) return res.status(403).json({ message: "No token provided" });
-
-  const token = bearerHeader.split(" ")[1];
-  jwt.verify(token, SECRET, (err, decoded) => {
-    if (err) return res.status(401).json({ message: "Failed to authenticate token" });
-    req.adminId = decoded.id;
-    req.adminRole = decoded.role;
-    if (decoded.role !== "VIEWADMIN" && decoded.role !== "superadmin" && decoded.role !== "admin") {
-      return res.status(403).json({ message: "Access denied" });
-    }
-    next();
-  });
-};
-
-// VIEWADMIN login is same as admin login — role is embedded in JWT
-// The frontend will route VIEWADMIN to a restricted dashboard
-// GET: VIEWADMIN-accessible reports (enquiry + final account only)
-router.get("/viewadmin/enquiry", verifyViewAdmin, async (req, res) => {
-  // Proxy through to the main enquiry handler by forwarding query params
-  req.url = `/enquiry?${new URLSearchParams(req.query).toString()}`;
-  res.redirect(307, `/admin/enquiry?${new URLSearchParams(req.query).toString()}`);
-});
-
 // ===== MEMBER PAYMENT SCHEDULE REPORT =====
-router.get("/payment-schedule", verifyToken, async (req, res) => {
+router.get("/payment-schedule", async (req, res) => {
   const { fromMonth, fromYear, toMonth, toYear, remark = "ALL" } = req.query;
 
   if (!fromMonth || !fromYear || !toMonth || !toYear) {
@@ -2486,4 +2320,4 @@ router.get("/payment-schedule", verifyToken, async (req, res) => {
   }
 });
 
-module.exports = router;
+module.exports = guard(router);
