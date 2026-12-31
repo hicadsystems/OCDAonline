@@ -1,504 +1,496 @@
-const express = require('express');
-const session = require('express-session');
-const bodyParser = require('body-parser');
-const serveIndex = require('serve-index');
-const {  request } = require('./db-wrapper');
-const pool = require('./db');
-const path = require('path');
-const cors = require('cors');
+const path = require("path");
+const express = require("express");
+const session = require("express-session");
+
+const config = require("./lib/config");
+const pool = require("./db");
+const { request } = require("./db-wrapper");
+const { hashPassword, verifyPassword, isGuessable, problemWith, MEMBER_MIN } = require("./lib/passwords");
+const { text, PHONE_RE, normalisePhone, phoneVariants, isEmail, isDate, isPlain } = require("./lib/input");
+const { rateLimit, failures } = require("./lib/rateLimit");
+const memberSessions = require("./lib/memberSessions");
+const codes = require("./lib/codes");
+const mailer = require("./lib/mailer");
+const schema = require("./lib/schema");
+const security = require("./lib/security");
+const adminAuth = require("./routes/adminAuth");
+const adminRoutes = require("./routes/admin");
+
 const app = express();
-const adminRoutes = require('./routes/admin');
-const PORT = process.env.PORT || 5500;
-
-app.use(cors({
-  origin: [
-    'http://localhost:5500',        // local frontend
-    'http://127.0.0.1:5500',
-    'https://oyinakokocda.org',       
-    // production
-  ],
-  methods: ['GET', 'POST', 'PUT', 'DELETE'],
-  credentials: true
-}));
-
-app.use(session({
-  secret: 'super-secret',
-  resave: false,
-  saveUninitialized: false,
-  cookie: {
-    secure: false,         // true for HTTPS
-    sameSite: 'lax'        // important for cookies across origin
-  }
-}));
-
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-app.use('/admin', adminRoutes);
-
-// Signup Endpoint
-app.post('/signup', async (req, res) => {
-  try {
-    const userData = req.body;
-    console.log('Signup data received:', userData);
-
-    const checkResult = await request(`
-      SELECT * FROM members WHERE PhoneNumber = @PhoneNumber
-    `).inputs({ PhoneNumber: userData.phoneNumber }).run();
-
-    if (checkResult.recordset.length > 0) {
-      return res.status(400).json({ field: 'phoneNumber', message: 'Phone number already exists' });
-    }
-
-    const insertInputs = {
-      othernames: userData.otherNames,
-      Surname: userData.surname,
-      email: userData.email || '',
-      Sex: userData.sex,
-      DOB: userData.dob,
-      Quarters: userData.quarters,
-      Ward: userData.ward,
-      Town: userData.town,
-      State: userData.state,
-      PhoneNumber: userData.phoneNumber,
-      phoneno2: userData.phoneNo2 || null,
-      Password: userData.password,
-      Title: userData.title,
-      HonTitle: userData.honTitle,
-      Qualifications: userData.qualifications || null,
-      Profession: userData.profession,
-      exitdate: userData.exitDate || null,
-      CreatedAt: new Date(),
-    };
-
-    const insertQuery = `
-      INSERT INTO members 
-      (othernames, Surname, email, Sex, DOB, Quarters, Ward, Town, State, PhoneNumber, Password, CreatedAt, phoneno2, Title, HonTitle, Qualifications, Profession, exitdate)
-      VALUES 
-      (@othernames, @Surname, @email, @Sex, @DOB, @Quarters, @Ward, @Town, @State, @PhoneNumber, @Password, @CreatedAt, @phoneno2, @Title, @HonTitle, @Qualifications, @Profession, @exitdate)
-    `;
-
-    await request(insertQuery).inputs(insertInputs).run();
-
-    if (req.session) {
-      req.session.phoneNumber = userData.phoneNumber;
-    } else {
-      console.warn('⚠️ Session middleware is missing.');
-    }
-
-    res.status(201).json({
-      message: 'Signup successful!',
-      phoneNumber: userData.phoneNumber
-    });
-
-  } catch (error) {
-    console.error('Signup error:', error);
-    res.status(500).json({ message: 'Signup failed. Try again later.' });
-  }
-});
-
-// Login Endpoint
-app.post('/login', async (req, res) => {
-  let conn;
-  try {
-    const { identifier, password } = req.body;
-    console.log('Login request received:', identifier, password);
-
-    conn = await pool.getConnection();
-    console.log('DB connection established');
-
-    let field, value;
-    if (/^\d+$/.test(identifier) && Number(identifier) <= 2147483647) {
-      field = 'Id';
-      value = parseInt(identifier, 10);
-    } else {
-      field = 'PhoneNumber';
-      value = identifier;
-    }
-
-    console.log(`Searching by ${field}:`, value);
-
-    const [rows] = await conn.execute(
-      `SELECT * FROM members WHERE ${field} = ? LIMIT 1`,
-      [value]
-    );
-
-    if (rows.length === 0) {
-      console.log('❌ No user found');
-      return res.status(400).json({ field: 'identifier', message: `${field} not found` });
-    }
-
-    const user = rows[0];
-    console.log('👤 User found:', user);
-
-    if (user.Password !== password) {
-      console.log('Password mismatch');
-      return res.status(400).json({ field: 'password', message: 'Incorrect password' });
-    }
-
-    req.session.userId = user.Id;
-    console.log('Login successful');
-
-    res.status(200).json({
-      message: 'Login successful',
-      id: user.Id,
-      phoneNumber: user.PhoneNumber,
-    });
-
-  } catch (err) {
-    console.error('❌ Login error:', err); // full error
-    res.status(500).json({ message: 'Login failed, server error' });
-  } finally {
-    if (conn) conn.release();
-  }
-});
-
-
-// Middleware
-app.use(bodyParser.json());
-app.use(express.static(path.join(__dirname, 'public')));
-
-app.use('/public', serveIndex(path.join(__dirname, 'public'), { icons: true }));
-
-app.get('/dashboard', (req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'dashboard.html'));
-});
-
-app.use((req, res, next) => {
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  next();
-});
-
-
-// Dummy login endpoint
-app.post('/api/login', (req, res) => {
-    const { username, password } = req.body;
-    if (username && password) {
-        res.json({ success: true, token: 'fake-jwt-token' });
-    } else {
-        res.status(400).json({ success: false, message: 'Missing credentials' });
-    }
-});
-
-// dashboard Endpoint//
-
-app.post('/api/profile', async (req, res) => { 
-  try {
-    const { phoneNumber } = req.body;
-    if (!phoneNumber) {
-      return res.status(400).json({ message: 'Phone number required' });
-    }
-
-    const result = await request`
-      SELECT 
-        othernames,
-        Surname,
-        PhoneNumber,
-        phoneno2,
-        Town,
-        email,
-        State,
-        Ward,
-        Quarters,
-        DOB,
-        Title,
-        HonTitle,
-        exitdate,
-        Qualifications
-      FROM members
-      WHERE PhoneNumber = ${phoneNumber}
-    `.run();
-
-    if (result.recordset.length === 0) {
-      return res.status(404).json({ message: 'User not found' });
-    }
-
-    const user = result.recordset[0];
-    const dob = new Date(user.DOB);
-    const age = new Date().getFullYear() - dob.getFullYear();
-
-    res.status(200).json({
-      othernames: user.othernames,
-      surname: user.Surname,
-      phoneNumber: user.PhoneNumber,
-      phoneNo2: user.phoneno2,
-      email: user.email,
-      town: user.Town,
-      state: user.State,
-      ward: user.Ward,
-      quarters: user.Quarters,
-      age: age,
-      title: user.Title,
-      honTitle: user.HonTitle,
-      exitDate: user.exitdate,
-      qualifications: user.Qualifications 
-    });
-
-  } catch (err) {
-    console.error('Error loading user profile:', err);
-    res.status(500).json({ message: 'Server error while loading profile' });
-  }
-});
-
-
-// Serve the dashboard HTML file
-
-app.get('/dashboard', (req, res) => {
-  const filePath = path.join(__dirname, 'public', 'dashboard.html');
-  res.sendFile(filePath);
-});
-
-//update profile route
-app.post('/api/update-profile', async (req, res) => {
-  const {
-    oldPhoneNumber,
-    phone,
-    phoneNo2,
-    surname,
-    othernames,
-    email,
-    State,
-    sex,
-    title,
-    honTitle,
-    Quarters,
-    Ward,
-    town,
-    qualifications,
-    profession,
-    exitDate
-  } = req.body;
-
-  if (!oldPhoneNumber) {
-    return res.status(400).json({ message: 'Current phone number is required' });
-  }
-
-  try {
-    const updates = [];
-    const inputs = [];
-
-    if (phone) {
-      updates.push('PhoneNumber = @newPhone');
-      inputs.push({ name: 'newPhone', value: phone });
-    }
-    if (phoneNo2) {
-      updates.push('phoneno2 = @phoneNo2');
-      inputs.push({ name: 'phoneNo2', value: phoneNo2 });
-    }
-    if (surname) {
-      updates.push('Surname = @surname');
-      inputs.push({ name: 'surname', value: surname });
-    }
-    if (othernames) {
-      updates.push('othernames = @othernames');
-      inputs.push({ name: 'othernames', value: othernames });
-    }
-    if (email) {
-      updates.push('email = @email');
-      inputs.push({ name: 'email', value: email });
-    }
-    if (State) {
-      updates.push('State = @state');
-      inputs.push({ name: 'state', value: State });
-    }
-    if (sex) {
-      updates.push('Sex = @sex');
-      inputs.push({ name: 'sex', value: sex });
-    }
-    if (title) {
-      updates.push('Title = @title');
-      inputs.push({ name: 'title', value: title });
-    }
-    if (honTitle) {
-      updates.push('HonTitle = @honTitle');
-      inputs.push({ name: 'honTitle', value: honTitle });
-    }
-    if (Quarters) {
-      updates.push('Quarters = @quarters');
-      inputs.push({ name: 'quarters', value: Quarters });
-    }
-    if (Ward) {
-      updates.push('Ward = @ward');
-      inputs.push({ name: 'ward', value: Ward });
-    }
-    if (town) {
-      updates.push('Town = @town');
-      inputs.push({ name: 'town', value: town });
-    }
-    if (qualifications) {
-      updates.push('Qualifications = @qualifications');
-      inputs.push({ name: 'qualifications', value: qualifications });
-    }
-    if (profession) {
-      updates.push('Profession = @profession');
-      inputs.push({ name: 'profession', value: profession });
-    }
-    if (exitDate) {
-      updates.push('exitdate = @exitDate');
-      inputs.push({ name: 'exitDate', value: exitDate });
-    }
-
-    if (updates.length === 0) {
-      return res.status(400).json({ message: 'No fields to update' });
-    }
-
-    inputs.push({ name: 'oldPhoneNumber', value: oldPhoneNumber });
-
-    const query = `
-      UPDATE members
-      SET ${updates.join(', ')}
-      WHERE PhoneNumber = @oldPhoneNumber
-    `;
-
-    const paramObject = Object.fromEntries(inputs.map(i => [i.name, i.value]));
-
-    const result = await request(query)
-      .inputs(paramObject)
-      .run();
-
-    if (result.rowsAffected[0] === 0) {
-      return res.status(404).json({ message: 'User not found' });
-    }
-
-    res.json({ success: true, message: 'Profile updated successfully' });
-
-  } catch (err) {
-    console.error('Update error:', err);
-    res.status(500).json({ success: false, message: 'Failed to update profile' });
-  }
-});
-
-
-// Forgot Password Route
-app.post('/api/reset-password', async (req, res) => {
-  const { phoneNumber, newPassword } = req.body;
-
-  if (!phoneNumber || !newPassword) {
-    return res.status(400).json({ message: 'Phone number and new password are required' });
-  }
-
-  try {
-    const result = await request`
-      UPDATE members
-      SET Password = ${newPassword}
-      WHERE PhoneNumber = ${phoneNumber}
-    `.run();
-
-    if (result.rowsAffected[0] === 0) {
-      return res.status(404).json({ message: 'User not found' });
-    }
-
-    res.json({ message: 'Password updated successfully' });
-  } catch (error) {
-    console.error('Reset Password Error:', error);
-    res.status(500).json({ message: 'Internal server error' });
-  }
-});
-
-
-//Fetch Individual Ledger Receipts
-
-app.get('/api/ledger-entry/:phoneno', async (req, res) => {
-  const { phoneno } = req.params;
-  try {
-const result = await request`
-        SELECT 
-          phoneno, 
-          amount, 
-          remark, 
-          DATE_FORMAT(transdate, '%Y-%m-%d') AS transdate, 
-          paydate 
-        FROM memberledger 
-        WHERE phoneno = ${phoneno}
-      `.run();
-      
-    res.json(result.recordset);
-  } catch (err) {
-    res.status(500).json({ error: 'Failed to fetch ledger entries' });
-  }
-});
-
-app.get('/api/member/ledger-entry/monthly-total', async (req, res) => {
-  const { month, phoneno } = req.query;
-  
-  if (!month || !phoneno) {
-    return res.status(400).json({ message: 'Missing month or phone number' });
-  }
-  
-  try {
-    // Using your adapter's correct syntax
-    const result = await request(`
-      SELECT SUM(amount) AS totalAmount
-      FROM memberledger
-      WHERE phoneno = @phoneno
-      AND DATE_FORMAT(transdate, '%Y-%m') = @month
-    `)
-    .inputs({ phoneno, month })
-    .run();
-    
-    const total = result.recordset[0]?.totalAmount || 0;
-    res.json({ total });
-    
-  } catch (err) {
-    console.error('Monthly total error:', err);
-    res.status(500).json({ message: 'Server error calculating monthly total' });
-  }
-});
-
-//. Fetch Enquiries by Ward
-app.get('/api/enquiry/:type/:value', async (req, res) => {
-  const { type, value } = req.params;
-  const { from, to } = req.query;
-
-  if (!['ward', 'quarters'].includes(type)) {
-    return res.status(400).json({ message: 'Invalid filter type' });
-  }
-
-  try {
-    let query = `
-      SELECT ml.*, m.ward FROM memberledger ml
-      JOIN members m ON ml.phoneno = m.PhoneNumber
-      WHERE m.${type} = @value
-    `;
-
-    if (from) query += ` AND ml.transdate >= @from `;
-    if (to) query += ` AND ml.transdate <= @to `;
-
-    // Build inputs object
-    const inputs = { value };
-    if (from) inputs.from = from;
-    if (to) inputs.to = to;
-
-    // Use your custom wrapper correctly
-    const result = await request(query).inputs(inputs).run();
-    res.json(result.recordset);
-  } catch (err) {
-    console.error('Enquiry error:', err);
-    res.status(500).json({ message: 'Server error during enquiry' });
-  }
-});
-
-//logout
-app.post('/logout', (req, res) => {
-  req.session.destroy(err => {
-    if (err) {
-      console.error('Logout failed:', err);
-      return res.status(500).json({ message: 'Logout failed' });
-    }
-    res.clearCookie('connect.sid');
-    res.status(200).json({ message: 'Logged out successfully' });
+const PUBLIC_DIR = path.join(__dirname, "public");
+const HOUR = 60 * 60 * 1000;
+
+// ---------------------------------------------------------------------------
+// Platform middleware
+// ---------------------------------------------------------------------------
+app.set("trust proxy", config.TRUST_PROXY); // needed for secure cookies and real client IPs
+app.disable("x-powered-by");
+app.use(security.headers);
+app.use(security.sameSiteOnly);
+
+app.use(
+  session({
+    name: "ocda.sid",
+    secret: config.SESSION_SECRET,
+    resave: false,
+    saveUninitialized: false,
+    rolling: true,
+    cookie: {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: "auto", // secure over HTTPS, still works on http://localhost
+      maxAge: 1000 * 60 * 60 * 8, // 8 hours of inactivity
+    },
+  }),
+);
+
+// JSON only: a form on another website can't send it
+app.use(express.json({ limit: "1mb" }));
+
+// The security tables are made on first start; until then nothing that needs them runs.
+app.use(["/admin", "/api", "/login", "/signup"], (req, res, next) => {
+  schema.ready().then(() => next(), (e) => {
+    console.error("⛔ Security tables are missing. Run sql/security_tables.sql as a user who may create tables:", e.message);
+    res.status(503).json({ message: "The service isn't available right now. Try again shortly." });
   });
 });
 
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+const emptyToNull = (v) => text(v) || null;
+const requireMember = memberSessions.required;
 
+function ageFrom(dob) {
+  if (!dob) return null;
+  const d = new Date(dob);
+  if (isNaN(d)) return null;
+  const now = new Date();
+  let age = now.getFullYear() - d.getFullYear();
+  const m = now.getMonth() - d.getMonth();
+  if (m < 0 || (m === 0 && now.getDate() < d.getDate())) age--;
+  return age;
+}
 
-process.on('uncaughtException', (err) => {
-  console.error('Uncaught Exception:', err.stack || err);
+const signupLimiter = rateLimit({ max: 10, windowMs: HOUR });
+const loginLimiter = rateLimit({ max: 30, failuresOnly: true });
+const codeLimiter = rateLimit({ max: 20, windowMs: HOUR });
+const loginTries = failures(); // 5 wrong passwords per account and address; 30 an hour in all
+const resetTries = failures({ perAddress: 5, total: 60 });
+
+const describe = (m) => ({ phone: m.PhoneNumber, surname: m.Surname, names: m.othernames, dob: m.DOB, email: m.email });
+
+/** The member with this phone number, however it was written down. An exact match wins. */
+async function memberByPhone(phone) {
+  const exact = normalisePhone(phone);
+  const v = phoneVariants(exact);
+  const [rows] = await pool.execute(
+    `SELECT Id, PhoneNumber, Password, Surname, othernames, DOB, email FROM members WHERE PhoneNumber IN (${v.map(() => "?").join(",")})`, v);
+  return rows.find((r) => r.PhoneNumber === exact) || (rows.length === 1 ? rows[0] : null);
+}
+
+async function setMemberPassword(member, password) {
+  await pool.execute("UPDATE members SET Password = ? WHERE Id = ?", [await hashPassword(password), member.Id]);
+  await memberSessions.passwordChanged(member.Id);
+  loginTries.clear(String(member.Id));
+  mailer.notify(member.email, "Your OCDA password was changed",
+    "The password on your OCDA member account was just changed and other devices were signed out.\n\nIf this wasn't you, contact the OCDA secretariat at once.");
+}
+
+// ---------------------------------------------------------------------------
+// Admin API and pages
+// ---------------------------------------------------------------------------
+app.use(security.pageGate);
+app.use("/admin", adminAuth.router);
+app.use("/admin", adminRoutes);
+
+// ---------------------------------------------------------------------------
+// Member: sign up / sign in / sign out / reset
+// ---------------------------------------------------------------------------
+app.post("/signup", signupLimiter, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const bad = (field, message) => res.status(400).json({ field, message });
+    const phone = normalisePhone(b.phoneNumber);
+    for (const field of ["surname", "otherNames", "sex", "dob", "quarters", "ward", "town", "state"]) {
+      if (!text(b[field])) return bad(field, "This field is required.");
+    }
+    for (const field of ["surname", "otherNames", "sex", "quarters", "ward", "town", "state", "title", "honTitle", "qualifications", "profession"]) {
+      if (!isPlain(text(b[field]))) return bad(field, "Use up to 100 characters, without < or >.");
+    }
+    if (!isDate(text(b.dob))) return bad("dob", "Enter your date of birth.");
+    if (text(b.exitDate) && !isDate(text(b.exitDate))) return bad("exitDate", "Enter a valid date, or leave this blank.");
+    if (text(b.email) && !isEmail(text(b.email))) return bad("email", "Enter a valid email address, or leave this blank.");
+    if (!PHONE_RE.test(phone)) return bad("phoneNumber", "Enter a Nigerian mobile number, e.g. 08012345678.");
+    if (text(b.phoneNo2) && !PHONE_RE.test(normalisePhone(b.phoneNo2))) return bad("phoneNo2", "Enter a Nigerian mobile number, or leave this blank.");
+    const weak = problemWith(b.password, { min: MEMBER_MIN, who: { phone, surname: text(b.surname), names: text(b.otherNames), dob: text(b.dob), email: text(b.email) } });
+    if (weak) return bad("password", weak);
+
+    const v = phoneVariants(phone);
+    const [exists] = await pool.execute("SELECT Id FROM members WHERE PhoneNumber IN (?, ?, ?) LIMIT 1", v);
+    if (exists.length) return bad("phoneNumber", "This phone number is already registered. Sign in instead.");
+    // Payments kept from a removed member must not open to whoever signs up with the number
+    const [records] = await pool.execute("SELECT 1 FROM memberledger WHERE phoneno IN (?, ?, ?) LIMIT 1", v);
+    if (records.length) return bad("phoneNumber", "The association already holds records for this number. Contact the secretariat to open your account.");
+
+    await request(`
+      INSERT INTO members
+        (othernames, Surname, email, Sex, DOB, Quarters, Ward, Town, State, PhoneNumber, Password, CreatedAt,
+         phoneno2, Title, HonTitle, Qualifications, Profession, exitdate)
+      VALUES
+        (@othernames, @Surname, @email, @Sex, @DOB, @Quarters, @Ward, @Town, @State, @PhoneNumber, @Password, @CreatedAt,
+         @phoneno2, @Title, @HonTitle, @Qualifications, @Profession, @exitdate)
+    `).inputs({
+      othernames: text(b.otherNames),
+      Surname: text(b.surname),
+      email: emptyToNull(b.email),
+      Sex: text(b.sex),
+      DOB: text(b.dob),
+      Quarters: text(b.quarters),
+      Ward: text(b.ward),
+      Town: text(b.town),
+      State: text(b.state),
+      PhoneNumber: phone,
+      phoneno2: normalisePhone(b.phoneNo2) || null,
+      Password: await hashPassword(b.password),
+      Title: emptyToNull(b.title),
+      HonTitle: emptyToNull(b.honTitle),
+      Qualifications: emptyToNull(b.qualifications),
+      Profession: emptyToNull(b.profession),
+      exitdate: emptyToNull(b.exitDate),
+      CreatedAt: new Date(),
+    }).run();
+
+    const created = await memberByPhone(phone);
+    if (created) await memberSessions.start(req, created);
+    res.status(201).json({ message: "Account created.", id: created?.Id });
+  } catch (error) {
+    console.error("Signup error:", error.message);
+    if (error.code === "ER_DUP_ENTRY") {
+      return res.status(400).json({ field: "phoneNo2", message: "One of these phone numbers or the email is already used by another member." });
+    }
+    res.status(500).json({ message: "Registration failed. Try again later." });
+  }
 });
 
-process.on('unhandledRejection', (reason, promise) => {
-  console.error('Unhandled Rejection at:', promise, 'reason:', reason.stack || reason);
+app.post("/login", loginLimiter, async (req, res) => {
+  try {
+    const identifier = text(req.body?.identifier);
+    const password = req.body?.password;
+    if (!identifier || typeof password !== "string" || !password) {
+      return res.status(400).json({ message: "Enter your phone number (or member ID) and password." });
+    }
+
+    // Short numbers are member IDs; anything that looks like a phone number is a phone number.
+    let user;
+    if (/^\d{1,9}$/.test(identifier)) {
+      [[user]] = await pool.execute("SELECT Id, PhoneNumber, Password, Surname, othernames, DOB, email FROM members WHERE Id = ?", [parseInt(identifier, 10)]);
+    } else user = await memberByPhone(identifier);
+
+    // Counted per account, so writing the number another way doesn't give more tries
+    const who = user ? String(user.Id) : `?${identifier.toLowerCase().slice(0, 40)}`;
+    if (!loginTries.take(who, req, res)) return;
+
+    // One answer, and the same work, whether or not the account exists
+    const { ok, needsUpgrade } = await verifyPassword(password, user && user.Password);
+    if (!ok) return res.status(401).json({ message: "That phone number (or member ID) and password don't match." });
+    loginTries.ok(who, req);
+
+    // Members have no second step, so a password a stranger could guess opens nothing.
+    if (!config.ALLOW_WEAK_MEMBER_PASSWORDS && isGuessable(password, describe(user))) {
+      return res.status(403).json({ code: "RESET_REQUIRED", message: "This password is too easy to guess, so it no longer works. Choose “Forgot your password?” to set a new one." });
+    }
+    if (needsUpgrade) await pool.execute("UPDATE members SET Password = ? WHERE Id = ?", [await hashPassword(password), user.Id]);
+
+    await memberSessions.start(req, user);
+    res.json({ message: "Signed in.", id: user.Id });
+  } catch (err) {
+    console.error("Login error:", err.message);
+    res.status(500).json({ message: "Sign in failed because of a server error. Try again shortly." });
+  }
 });
 
-app.listen(PORT, () => {
-  console.log(`🚀 Server running on http://localhost:${PORT}`);
+app.post("/logout", (req, res) => {
+  if (!req.session) return res.json({ message: "Signed out." });
+  req.session.destroy((err) => {
+    if (err) {
+      console.error("Logout failed:", err);
+      return res.status(500).json({ message: "Sign out failed." });
+    }
+    res.clearCookie("ocda.sid");
+    res.json({ message: "Signed out." });
+  });
+});
+
+// Forgotten password, step 1: a one-time code goes to the phone and e-mail already on record.
+app.post("/api/forgot-password", codeLimiter, async (req, res) => {
+  const phone = normalisePhone(req.body?.phoneNumber);
+  if (!PHONE_RE.test(phone)) return res.status(400).json({ field: "phoneNumber", message: "Enter a Nigerian mobile number, e.g. 08012345678." });
+  // The same answer, before anything is sent, whether or not the member exists
+  res.json({ message: `If that number belongs to a member, a code is on its way to the contact details we hold. It works for ${codes.MINUTES} minutes. Nothing received? Contact the secretariat to reset your password.` });
+  try {
+    const m = await memberByPhone(phone);
+    if (!m) return;
+    const byEmail = m.email && mailer.canEmail(), bySms = mailer.canSms() && PHONE_RE.test(normalisePhone(m.PhoneNumber));
+    if (!byEmail && !bySms) return console.warn(`Reset code for member ${m.Id} not sent: no e-mail on record, or no message service set up.`);
+    const code = await codes.issue("member-reset", m.Id);
+    if (!code) return;
+    const sent = await Promise.allSettled([
+      byEmail && mailer.emailCode(m.email, code, "set a new member password", codes.MINUTES),
+      bySms && mailer.smsCode(normalisePhone(m.PhoneNumber), code, codes.MINUTES),
+    ].filter(Boolean));
+    sent.filter((r) => r.status === "rejected").forEach((r) => console.error("⛔ Reset code not sent:", r.reason.message));
+    if (sent.every((r) => r.status === "rejected")) await codes.drop("member-reset", m.Id);
+  } catch (e) { console.error("⛔ Reset code not sent:", e.message); }
+});
+
+// Step 2: the code and the new password.
+app.post("/api/reset-password", codeLimiter, async (req, res) => {
+  const phone = normalisePhone(req.body?.phoneNumber), code = text(req.body?.code), next = req.body?.newPassword;
+  if (!phone || !code) return res.status(400).json({ message: "Enter your phone number and the code we sent." });
+  try {
+    const m = await memberByPhone(phone);
+    const plain = problemWith(next, { min: MEMBER_MIN, who: { phone } });
+    if (plain) return res.status(400).json({ field: "newPassword", message: plain });
+    if (!resetTries.take(m ? String(m.Id) : `?${phone.slice(0, 40)}`, req, res)) return;
+    if (!m || !(await codes.use("member-reset", m.Id, code))) {
+      return res.status(400).json({ field: "code", message: "That code is wrong, has expired or was already used. Ask for a new one." });
+    }
+    await setMemberPassword(m, next);
+    resetTries.clear(String(m.Id));
+    res.json({ message: "Password updated." });
+  } catch (error) {
+    console.error("Reset password error:", error.message);
+    res.status(500).json({ message: "Password reset failed because of a server error." });
+  }
+});
+
+/** The signed-in member typed their current password? Answers when not. */
+async function confirmMember(req, res, field) {
+  const who = String(req.member.id);
+  if (!loginTries.take(who, req, res)) return null;
+  const [[row]] = await pool.execute("SELECT Id, PhoneNumber, Password, Surname, othernames, DOB, email FROM members WHERE Id = ?", [req.member.id]);
+  if (!row || !(await verifyPassword(req.body?.currentPassword, row.Password)).ok) {
+    res.status(403).json({ field, code: "PASSWORD_REQUIRED", message: "Enter your current password correctly to make this change." });
+    return null;
+  }
+  loginTries.ok(who, req);
+  return row;
+}
+
+app.post("/api/me/password", requireMember, async (req, res) => {
+  try {
+    const row = await confirmMember(req, res, "currentPassword");
+    if (!row) return;
+    const problem = problemWith(req.body.newPassword, { min: MEMBER_MIN, who: describe(row) });
+    if (problem) return res.status(400).json({ field: "newPassword", message: problem });
+    await setMemberPassword(row, req.body.newPassword);
+    await memberSessions.start(req, row); // this device stays signed in, every other one is out
+    res.json({ message: "Password changed. Your other devices were signed out." });
+  } catch (e) {
+    console.error("Change password error:", e.message);
+    res.status(500).json({ message: "Your password couldn't be changed." });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Member portal API — always scoped to the signed-in member
+// ---------------------------------------------------------------------------
+app.get("/api/me", requireMember, async (req, res) => {
+  try {
+    const result = await request(`
+      SELECT m.Id, m.othernames, m.Surname, m.PhoneNumber, m.phoneno2, m.email, m.Sex, m.DOB,
+             m.Town, m.State, s.statename AS StateName, m.Ward, m.Quarters, m.Title, m.HonTitle,
+             m.Qualifications, m.Profession, m.exitdate, m.CreatedAt
+      FROM members m
+      LEFT JOIN state s ON s.statecode = m.State
+      WHERE m.PhoneNumber = @phone
+      LIMIT 1
+    `)
+      .inputs({ phone: req.member.phone })
+      .run();
+
+    const u = result.recordset[0];
+    if (!u) {
+      req.session.destroy(() => {});
+      return res.status(401).json({ message: "Your account could not be found. Sign in again." });
+    }
+
+    res.json({
+      id: u.Id,
+      othernames: u.othernames,
+      surname: u.Surname,
+      phoneNumber: u.PhoneNumber,
+      phoneNo2: u.phoneno2,
+      email: u.email,
+      sex: u.Sex,
+      dob: u.DOB,
+      age: ageFrom(u.DOB),
+      town: u.Town,
+      state: u.State,
+      stateName: u.StateName || u.State,
+      ward: u.Ward,
+      quarters: u.Quarters,
+      title: u.Title,
+      honTitle: u.HonTitle,
+      qualifications: u.Qualifications,
+      profession: u.Profession,
+      exitDate: u.exitdate,
+      memberSince: u.CreatedAt,
+    });
+  } catch (err) {
+    console.error("Profile error:", err);
+    res.status(500).json({ message: "Your profile couldn't be loaded." });
+  }
+});
+
+app.put("/api/me", requireMember, async (req, res) => {
+  // Map request fields -> columns. The primary phone number is changed by an administrator only.
+  const editable = {
+    surname: { col: "Surname", required: true },
+    othernames: { col: "othernames", required: true },
+    sex: { col: "Sex", required: true },
+    quarters: { col: "Quarters", required: true },
+    ward: { col: "Ward", required: true },
+    state: { col: "State", required: true },
+    town: { col: "Town", required: true },
+    phoneNo2: { col: "phoneno2" },
+    email: { col: "email" },
+    title: { col: "Title" },
+    honTitle: { col: "HonTitle" },
+    qualifications: { col: "Qualifications" },
+    profession: { col: "Profession" },
+    exitDate: { col: "exitdate" },
+  };
+
+  const sets = [];
+  const inputs = { phone: req.member.phone };
+  for (const [key, def] of Object.entries(editable)) {
+    if (!(key in (req.body || {}))) continue;
+    const value = emptyToNull(req.body[key]);
+    if (value && !isPlain(value)) return res.status(400).json({ field: key, message: "Use up to 100 characters, without < or >." });
+    if (key === "exitDate" && value && !isDate(value)) return res.status(400).json({ field: key, message: "Enter a valid date, or leave this blank." });
+    if (def.required && !value) return res.status(400).json({ field: key, message: "This field can't be empty." });
+    if (key === "phoneNo2" && value && !PHONE_RE.test(normalisePhone(value))) {
+      return res.status(400).json({ field: key, message: "Enter a Nigerian mobile number, or leave this blank." });
+    }
+    if (key === "email" && value && !isEmail(value)) {
+      return res.status(400).json({ field: key, message: "Enter a valid email address, or leave this blank." });
+    }
+    sets.push(`${def.col} = @${key}`);
+    inputs[key] = key === "phoneNo2" && value ? normalisePhone(value) : value;
+  }
+
+  if (sets.length === 0) return res.status(400).json({ message: "There were no changes to save." });
+
+  try {
+    // Reset codes go to this address, so a session left open must not be enough to change it
+    if ("email" in inputs) {
+      const [[now]] = await pool.execute("SELECT email FROM members WHERE Id = ?", [req.member.id]);
+      if ((now?.email || "") !== (inputs.email || "")) {
+        if (!(await confirmMember(req, res, "email"))) return;
+        mailer.notify(now?.email, "The email on your OCDA account was changed",
+          "The email address on your OCDA member account was just changed.\n\nIf this wasn't you, contact the OCDA secretariat at once.");
+      }
+    }
+    await request(`UPDATE members SET ${sets.join(", ")} WHERE PhoneNumber = @phone`).inputs(inputs).run();
+    res.json({ message: "Profile saved." });
+  } catch (err) {
+    console.error("Profile update error:", err);
+    if (err.code === "ER_DUP_ENTRY") {
+      return res.status(400).json({ message: "That second phone number or email is already used by another member." });
+    }
+    res.status(500).json({ message: "Your changes couldn't be saved." });
+  }
+});
+
+app.get("/api/me/receipts", requireMember, async (req, res) => {
+  try {
+    const result = await request(`
+      SELECT id, amount, remark,
+             DATE_FORMAT(transdate, '%Y-%m-%d') AS transdate,
+             DATE_FORMAT(paydate, '%Y-%m-%d') AS paydate
+      FROM memberledger
+      WHERE phoneno = @phone
+      ORDER BY transdate DESC, id DESC
+    `)
+      .inputs({ phone: req.member.phone })
+      .run();
+    res.json(result.recordset);
+  } catch (err) {
+    console.error("Receipts error:", err);
+    res.status(500).json({ message: "Your receipts couldn't be loaded." });
+  }
+});
+
+// Community totals by ward or quarter. Returns totals only — never other members' payments.
+app.get("/api/enquiry/:type/:value", requireMember, async (req, res) => {
+  const { type, value } = req.params;
+  const { from, to } = req.query;
+  const column = { ward: "Ward", quarters: "Quarters" }[type];
+  if (!column) return res.status(400).json({ message: "Choose ward or quarter." });
+
+  let sql = `
+    SELECT m.Ward AS ward, SUM(ml.amount) AS amount, COUNT(DISTINCT ml.phoneno) AS members
+    FROM memberledger ml
+    JOIN members m ON ml.phoneno = m.PhoneNumber
+    WHERE m.${column} = @value`;
+  const inputs = { value };
+  if (from) { sql += " AND ml.transdate >= @from"; inputs.from = from; }
+  if (to) { sql += " AND ml.transdate <= @to"; inputs.to = to; }
+  sql += " GROUP BY m.Ward ORDER BY m.Ward";
+
+  try {
+    const result = await request(sql).inputs(inputs).run();
+    res.json(result.recordset.map((r) => ({ ward: r.ward, amount: Number(r.amount || 0), members: Number(r.members || 0) })));
+  } catch (err) {
+    console.error("Enquiry error:", err);
+    res.status(500).json({ message: "The enquiry couldn't be run." });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Pages & static files
+// ---------------------------------------------------------------------------
+app.get("/dashboard", (req, res) => res.sendFile(path.join(PUBLIC_DIR, "dashboard.html")));
+
+app.use(
+  express.static(PUBLIC_DIR, {
+    extensions: ["html"],
+    setHeaders(res, filePath) {
+      if (filePath.includes(`${path.sep}photos${path.sep}`)) {
+        res.setHeader("Cache-Control", "public, max-age=604800"); // 7 days
+      } else if (/\.(html|css|js)$/.test(filePath)) {
+        // Always revalidate pages, styles and scripts so updates show up straight away
+        res.setHeader("Cache-Control", "no-cache");
+      }
+    },
+  }),
+);
+
+app.use("/api", (req, res) => res.status(404).json({ message: "Not found." }));
+app.use((req, res) => res.status(404).sendFile(path.join(PUBLIC_DIR, "404.html")));
+
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  if (res.headersSent) return;
+  if (err.status >= 400 && err.status < 500) return res.status(err.status).json({ message: "That request couldn't be understood." });
+  console.error("Unhandled error:", err);
+  res.status(500).json({ message: "Something went wrong on the server." });
+});
+
+process.on("unhandledRejection", (reason) => {
+  console.error("Unhandled rejection:", reason && reason.stack ? reason.stack : reason);
+});
+process.on("uncaughtException", (err) => {
+  console.error("Uncaught exception:", err.stack || err);
+});
+
+if (!mailer.canEmail()) {
+  console.warn("⚠️  No e-mail service in .env: forgotten passwords can't be reset online, and administrators need a set-up code from: node scripts/security.js setup-code <email>");
+}
+schema.ready().then(() => console.log("Security tables ready."), (e) => console.error("⛔ Security tables couldn't be created:", e.message));
+
+app.listen(config.PORT, () => {
+  console.log(`OCDA server running on http://localhost:${config.PORT}`);
 });

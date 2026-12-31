@@ -1,109 +1,46 @@
-const isLocal = window.location.hostname === 'localhost';
-const BASE_URL = isLocal ? 'http://localhost:5500' : 'https://oyinakokocda.org'; 
-  
-  function showError(fieldId, message) {
-    const errorElement = document.getElementById(fieldId + 'Error');
-    const inputElement = document.getElementById(fieldId);
-      
-    if (errorElement) {
-      errorElement.textContent = message;
-      errorElement.style.display = 'block';
-      inputElement.style.borderColor = '#e74c3c';
-    }
-  }
+/* Member password reset: a one-time code first, then the new password. */
+document.addEventListener("DOMContentLoaded", () => {
+  const O = window.OCDA;
+  const form = document.querySelector("main form");
+  const input = document.getElementById("phoneNumber"), second = document.getElementById("secondStep");
+  const btn = form.querySelector("button[type=submit]");
 
-  function clearError(fieldId) {
-    const errorElement = document.getElementById(fieldId + 'Error');
-    const inputElement = document.getElementById(fieldId);
-      
-    if (errorElement) {
-      errorElement.style.display = 'none';
-      inputElement.style.borderColor = '#e1e5e9';
-    }
-  }
+  const prefill = sessionStorage.getItem("prefillPhoneNumber");
+  if (prefill) { input.value = prefill; sessionStorage.removeItem("prefillPhoneNumber"); }
 
-
-  // Load and prefill phone number when the page loads
-  document.addEventListener('DOMContentLoaded', function() {
-    // Get the prefilled phone number from sessionStorage
-    const prefillPhoneNumber = sessionStorage.getItem('prefillPhoneNumber');
-    const phoneInput = document.getElementById('phoneNumber');
-    
-    if (phoneInput && prefillPhoneNumber) {
-      phoneInput.value = prefillPhoneNumber;
-      // Optional: Clear the stored value after using it
-      sessionStorage.removeItem('prefillPhoneNumber');
-    }
-  });
-
-
-  document.getElementById('forgotPasswordForm').addEventListener('submit', async function (e) {
-    e.preventDefault();
-    
-    const phoneNumber = document.getElementById('phoneNumber').value.trim();
-    const newPassword = document.getElementById('newPassword').value;
-    const confirmPassword = document.getElementById('confirmPassword').value;
-    
-    let isValid = true;
-    clearError('phoneNumber');
-    clearError('newPassword');
-    clearError('confirmPassword');
-    
-    // Enhanced phone number validation
-    if (!phoneNumber) {
-      showError('phoneNumber', 'Phone number is required');
-      isValid = false;
-    } else if (phoneNumber.length < 10) {
-      showError('phoneNumber', 'Please enter a valid phone number');
-      isValid = false;
-    }
-    
-    if (!newPassword || newPassword.length < 6) {
-      showError('newPassword', 'Password must be at least 6 characters');
-      isValid = false;
-    }
-    
-    if (newPassword !== confirmPassword) {
-      showError('confirmPassword', 'Passwords do not match');
-      isValid = false;
-    }
-    
-    if (!isValid) return;
-    
-    // Show loading state
-    const submitButton = e.target.querySelector('button[type="submit"]');
-    const originalText = submitButton?.textContent;
-    if (submitButton) {
-      submitButton.disabled = true;
-      submitButton.textContent = 'Resetting...';
-    }
-    
+  async function send(url, body, then) {
+    O.setBusy(btn, true, "Please wait…");
     try {
-      const res = await fetch(`${BASE_URL}/api/reset-password`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phoneNumber, newPassword })
-      });
-      
-      const data = await res.json();
-      
-      if (res.ok) {
-        alert('Password reset successful!');
-        // Clear the form
-        document.getElementById('forgotPasswordForm').reset();
-        // Redirect back to login or member page
-        window.location.href = 'member.html';
-      } else {
-        alert(data.message || 'Failed to reset password');
-      }
-    } catch (error) {
-      console.error('Error:', error);
-      alert('An error occurred. Please try again later.');
-    } finally {
-      // Reset button state
-      if (submitButton) {
-        submitButton.disabled = false;
-        submitButton.textContent = originalText;
-      }
+      const r = await O.api(url, { method: "POST", body });
+      O.setBusy(btn, false);
+      then(r);
+    } catch (err) {
+      O.setBusy(btn, false);
+      if (err.field && document.getElementById(err.field)) O.setFieldError(err.field, err.message);
+      else O.showAlert("resetAlert", err.message, "error");
     }
+  }
+
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    O.clearFieldErrors(form);
+    O.hideAlert("resetAlert");
+    const who = input.value.trim();
+    if (!O.validPhone(who)) { O.setFieldError("phoneNumber", "Enter a Nigerian mobile number, e.g. 08012345678."); return; }
+
+    if (second.hidden) {
+      send("/api/forgot-password", { phoneNumber: who }, (r) => {
+        O.showAlert("resetAlert", r.message, "info");
+        second.hidden = false; input.readOnly = true; btn.textContent = "Set new password";
+        form.code.focus();
+      });
+      return;
+    }
+    const code = form.code.value.trim(), newPassword = form.newPassword.value;
+    let ok = true;
+    if (!code) { O.setFieldError("code", "Enter the code we sent."); ok = false; }
+    if (newPassword.length < 8) { O.setFieldError("newPassword", "Use at least 8 characters."); ok = false; }
+    if (newPassword !== form.confirmPassword.value) { O.setFieldError("confirmPassword", "The passwords don't match."); ok = false; }
+    if (ok) send("/api/reset-password", { phoneNumber: who, code, newPassword }, () => { location.href = "/member.html?reset=1"; });
   });
+});

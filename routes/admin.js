@@ -1,375 +1,370 @@
-const express = require('express');
+const express = require("express");
 const router = express.Router();
-const pool = require('../db');
-const bcrypt = require('bcryptjs');
-const jwt = require('jsonwebtoken');
-const SECRET = 'your_jwt_secret';
-const {  request } = require('../db-wrapper');
+const pool = require("../db");
+const { request } = require("../db-wrapper");
+const { hashPassword, problemWith, ADMIN_MIN, MEMBER_MIN } = require("../lib/passwords");
+const { text, normalisePhone, phoneVariants, PHONE_RE, isEmail, isPlain } = require("../lib/input");
+const sessions = require("../lib/adminSessions");
+const memberSessions = require("../lib/memberSessions");
+const mfa = require("../lib/mfa");
+const { guard } = require("../lib/access");
+const audit = require("../lib/auditTrail");
+const { clearLoginTries } = require("./adminAuth");
 
-// Token verification middleware
-const verifyToken = (req, res, next) => {
-  const bearerHeader = req.headers['authorization'];
+// Sign-in, role and audit checks are put in front of every route by guard() at the
+// end of this file, from the list in lib/accessRules.js. req.admin is the administrator.
 
-  if (!bearerHeader) {
-    return res.status(403).json({ message: 'No token provided' });
+const ROLES = ["admin", "superadmin", "VIEWADMIN"];
+const idOf = (req) => (/^\d{1,18}$/.test(req.params.id) ? req.params.id : "0");
+const isSelf = (req) => String(req.params.id) === String(req.admin.id);
+
+/** Checks the name, e-mail and role of an administrator form. */
+function adminForm(body) {
+  const fullname = text(body?.fullname), email = text(body?.email), role = body?.role;
+  if (!fullname || !email) return { problem: "Full name and email are required." };
+  if (!isPlain(fullname, 50)) return { problem: "Enter a full name of up to 50 characters, without < or >." };
+  if (!isEmail(email)) return { problem: "Enter a valid email address." };
+  if (!ROLES.includes(role)) return { problem: "Choose a role." };
+  return { fullname, email, role };
+}
+
+// Create admin (the very first one is made on the server: node scripts/security.js create-admin)
+router.post("/create", async (req, res) => {
+  try {
+    const f = adminForm(req.body);
+    const problem = f.problem || problemWith(req.body.password, { min: ADMIN_MIN, who: { names: f.fullname, email: f.email } });
+    if (problem) return res.status(400).json({ message: problem });
+    const exists = await request("SELECT Id FROM admins WHERE email = @email").inputs({ email: f.email }).run();
+    if (exists.recordset.length) return res.status(409).json({ message: "An administrator with this email already exists." });
+    await request("INSERT INTO admins (fullname, email, password, role, active, created_at) VALUES (@fullname, @email, @pw, @role, 1, @now)")
+      .inputs({ ...f, pw: await hashPassword(req.body.password), now: new Date() }).run();
+    res.status(201).json({ message: "Administrator created." });
+  } catch (err) {
+    console.error("Create Admin Error:", err.message);
+    if (err.code === "ER_DUP_ENTRY") return res.status(409).json({ message: "An administrator with this name or email already exists." });
+    res.status(500).json({ message: "Server error" });
   }
+});
 
-  const token = bearerHeader.split(' ')[1]; // Removes "Bearer " part
-
-  jwt.verify(token, SECRET, (err, decoded) => {
-    if (err) {
-      return res.status(401).json({ message: 'Failed to authenticate token' });
-    }
-
-    req.adminId = decoded.id; //Attach to request
-    next();
-  });
+// Activate / deactivate admin
+const setActive = (active) => async (req, res) => {
+  try {
+    if (!active && isSelf(req)) return res.status(400).json({ message: "You can't deactivate your own account." });
+    const result = await request("UPDATE admins SET active = @active WHERE Id = @id").inputs({ id: idOf(req), active }).run();
+    if (result.rowsAffected[0] === 0) return res.status(404).json({ message: "Admin not found" });
+    if (!active) await sessions.endAll(idOf(req));
+    res.json({ message: active ? "Admin activated" : "Admin deactivated" });
+  } catch (err) {
+    console.error("Admin status error:", err.message);
+    res.status(500).json({ message: "Server error" });
+  }
 };
-
-// Create Admin (no password hashing)
-router.post('/create', async (req, res) => {
-  try {
-    // Count existing admins
-    const countResult = await request`SELECT COUNT(*) AS count FROM admins`.run();
-    const adminCount = countResult.recordset[0].count;
-    const created_at = new Date();
-
-    // If admins exist, require JWT token
-    if (adminCount > 0) {
-      const token = req.headers['authorization'];
-      if (!token) return res.status(403).json({ message: 'No token provided' });
-
-      try {
-        jwt.verify(token, SECRET);
-      } catch (err) {
-        return res.status(401).json({ message: 'Invalid token' });
-      }
-    }
-
-    const { fullname, email, password, role } = req.body;
-
-    // Check if admin email already exists
-    const checkResult = await request`
-      SELECT * FROM admins WHERE email = ${email}
-    `.run();
-
-    if (checkResult.recordset.length > 0) {
-      return res.status(409).json({ message: 'Admin already exists' });
-    }
-
-    // Insert new admin
-    await request`
-      INSERT INTO admins (fullname, email, password, role, created_at)
-      VALUES (${fullname}, ${email}, ${password}, ${role}, ${created_at})
-    `.run();
-
-    res.status(201).json({ message: 'Admin created successfully' });
-
-  } catch (err) {
-    console.error('Create Admin Error:', err);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
-
-// Activate admin
-router.patch('/activate/:id', verifyToken, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const result = await request('UPDATE admins SET active = 1 WHERE id = @id')
-      .inputs({id})
-      .run();
-    if (result.rowsAffected[0] === 0) return res.status(404).json({ message: 'Admin not found' });
-    res.json({ message: 'Admin activated' });
-  } catch (err) {
-    res.status(500).json({ message: 'Server error' });
-  }
-});
-
-// Deactivate admin
-router.patch('/deactivate/:id', verifyToken, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const result = await request('UPDATE admins SET active = 0 WHERE id = @id')
-     .inputs({id})
-     .run();
-     
-    if (result.rowsAffected[0] === 0) return res.status(404).json({ message: 'Admin not found' });
-    res.json({ message: 'Admin deactivated' });
-  } catch (err) {
-    res.status(500).json({ message: 'Server error' });
-  }
-});
+router.patch("/activate/:id", setActive(1));
+router.patch("/deactivate/:id", setActive(0));
 
 // Delete admin
-router.delete('/delete/:id', verifyToken, async (req, res) => {
+router.delete("/delete/:id", async (req, res) => {
   try {
-    const { id } = req.params;
-    const result = await request('DELETE FROM admins WHERE id = @id')
-      .inputs({id})
-      .run();
-    if (result.rowsAffected[0] === 0) return res.status(404).json({ message: 'Admin not found' });
-    res.json({ message: 'Admin deleted' });
+    if (isSelf(req)) return res.status(400).json({ message: "You can't delete your own account." });
+    const result = await request("DELETE FROM admins WHERE Id = @id").inputs({ id: idOf(req) }).run();
+    if (result.rowsAffected[0] === 0) return res.status(404).json({ message: "Admin not found" });
+    await sessions.endAll(idOf(req));
+    await mfa.reset(idOf(req));
+    res.json({ message: "Admin deleted" });
   } catch (err) {
-    res.status(500).json({ message: 'Server error' });
+    console.error("Delete Admin Error:", err.message);
+    res.status(500).json({ message: "Server error" });
   }
 });
 
-//  Login (no password hashing)
-router.post('/login', async (req, res) => {
+// Lost phone: forget the authenticator app, so the next sign-in sets it up again
+router.post("/reset-2fa/:id", async (req, res) => {
   try {
-    const { email, password } = req.body;
-
-    const result = await request('SELECT * FROM admins WHERE email = @email')
-      .inputs({ email })
-      .run();
-
-    if (result.recordset.length === 0) {
-      return res.status(401).json({ message: 'Invalid credentials' });
-    }
-
-    const admin = result.recordset[0];
-    if (password !== admin.password) {
-      return res.status(401).json({ message: 'Invalid credentials' });
-    }
-    if (admin.active === 0 || admin.active === false || admin.active === '0') {
-      return res.status(403).json({ message: 'Account is deactivated. Please contact a superadmin.' });
-    }
-
-    const token = jwt.sign({ id: admin.Id }, SECRET, { expiresIn: '1d' });
-    res.status(200).json({
-      message: 'Login successful',
-      token,
-      admin: { id: admin.Id, fullname: admin.fullname, role: admin.role }
-    });
+    if (isSelf(req)) return res.status(400).json({ message: "Ask another super administrator to reset your own two-step sign-in." });
+    const found = await request("SELECT Id FROM admins WHERE Id = @id").inputs({ id: idOf(req) }).run();
+    if (!found.recordset.length) return res.status(404).json({ message: "Admin not found" });
+    await mfa.reset(idOf(req));
+    await sessions.endAll(idOf(req));
+    res.json({ message: "Two-step sign-in was reset. They'll set it up again when they next sign in." });
   } catch (err) {
-    console.error('Login Error:', err);
-    res.status(500).json({ message: 'Server error' });
+    console.error("Reset 2FA Error:", err.message);
+    res.status(500).json({ message: "Server error" });
   }
 });
 
-router.get('/login', (req, res) => {
-  res.status(405).json({ message: 'Use POST to log in.' });
-});
-
-
-// Admin Forgot Password Route
-router.post('/reset-adminpassword', async (req, res) => {
-  const { email, newPassword } = req.body;
-
-  if (!email || !newPassword) {
-    return res.status(400).json({ message: 'Email and new password are required' });
-  }
-
+// List admins
+router.get("/list", async (req, res) => {
   try {
-    const result = await request`
-      UPDATE admins
-      SET [Password] = ${newPassword}
-      WHERE [Email] = ${email}
-    `.run();
-
-    if (result.rowsAffected[0] === 0) {
-      return res.status(404).json({ message: 'User not found' });
-    }
-
-    res.json({ message: 'Password updated successfully' });
-  } catch (error) {
-    console.error('Reset Password Error:', error);
-    res.status(500).json({ message: 'Internal server error' });
-  }
-});
-
-//  List admins
-router.get('/list', verifyToken, async (req, res) => {
-  try {
-    
-    const result = await request('SELECT Id, fullname, email, role, active FROM admins').run();
+    const result = await request(`
+      SELECT a.Id, a.fullname, a.email, a.role, a.active, (s.totp_secret IS NOT NULL) AS twoStep
+      FROM admins a LEFT JOIN admin_security s ON s.admin_id = a.Id ORDER BY a.fullname`).run();
     res.json(result.recordset);
   } catch (err) {
-    console.error('List Admin Error:', err);
-    res.status(500).json({ message: 'Server error' });
+    console.error("List Admin Error:", err.message);
+    res.status(500).json({ message: "Server error" });
   }
 });
 
-//  Update Admin
-router.put('/update/:id', verifyToken, async (req, res) => {
+// Update admin (optional new password)
+router.put("/update/:id", async (req, res) => {
   try {
-    const { id } = req.params;
-    const { fullname, email, role } = req.body;
-
-    await request('UPDATE admins SET fullname=@fullname, email=@email, role=@role WHERE id=@id')
-      .inputs({ id, fullname, email, role })
-      .run();
-
-    res.json({ message: 'Admin updated successfully' });
+    const id = idOf(req), f = adminForm(req.body), password = req.body?.password;
+    if (f.problem) return res.status(400).json({ message: f.problem });
+    if (isSelf(req) && f.role !== "superadmin") return res.status(400).json({ message: "You can't remove your own super administrator role." });
+    if (password) {
+      if (isSelf(req)) return res.status(400).json({ message: "Change your own password under My security." });
+      const problem = problemWith(password, { min: ADMIN_MIN, who: { names: f.fullname, email: f.email } });
+      if (problem) return res.status(400).json({ message: problem });
+    }
+    const result = await request("UPDATE admins SET fullname=@fullname, email=@email, role=@role WHERE Id=@id").inputs({ id, ...f }).run();
+    if (result.rowsAffected[0] === 0) return res.status(404).json({ message: "Admin not found" });
+    if (password) {
+      await request("UPDATE admins SET password=@pw WHERE Id=@id").inputs({ id, pw: await hashPassword(password) }).run();
+      await sessions.endAll(id);
+      clearLoginTries(id);
+    }
+    res.json({ message: "Admin updated successfully" });
   } catch (err) {
-    console.error('Update Admin Error:', err);
-    res.status(500).json({ message: 'Server error' });
+    console.error("Update Admin Error:", err.message);
+    if (err.code === "ER_DUP_ENTRY") return res.status(409).json({ message: "Another administrator already uses that name or email." });
+    res.status(500).json({ message: "Server error" });
   }
 });
+
+// Audit trail
+router.get("/audit", async (req, res) => {
+  try {
+    const { search, from, to, page } = req.query;
+    res.json(await audit.list({ search: text(search), from: text(from), to: text(to), page: text(page) }));
+  } catch (err) {
+    console.error("Audit list error:", err.message);
+    res.status(500).json({ message: "The audit trail couldn't be read." });
+  }
+});
+router.get("/audit/verify", async (req, res) => {
+  try { res.json(await audit.verify()); } catch (err) {
+    console.error("Audit check error:", err.message);
+    res.status(500).json({ message: "The audit trail couldn't be checked." });
+  }
+});
+
+/** Checks details typed for a member. Returns a message, or null. */
+function memberProblem(b, { creating = false } = {}) {
+  for (const [k, v] of Object.entries(b || {})) {
+    if (k === "Password" || v == null) continue;
+    if (typeof v !== "string" && typeof v !== "number") return `${k} isn't valid.`;
+    if (!isPlain(String(v), 255)) return `${k} can't contain < or > and must be under 255 characters.`;
+  }
+  const phone = b?.PhoneNumber;
+  if ((creating || phone !== undefined) && !/^\+?[\d\s-]{6,20}$/.test(text(phone))) return "Enter a valid phone number.";
+  if (text(b?.email) && !isEmail(text(b.email))) return "Enter a valid email address.";
+  if (text(b?.Password)) {
+    return problemWith(text(b.Password), { min: MEMBER_MIN, who: { phone, surname: b.Surname, names: b.othernames, dob: b.DOB, email: b.email } });
+  }
+  return creating ? "Enter a password for the member." : null;
+}
 
 // Dashboard Data
-router.get('/dashboard', verifyToken, async (req, res) => {
+router.get("/dashboard", async (req, res) => {
   try {
     const [ledger, summary, expenses, std] = await Promise.all([
-      request('SELECT TOP (1000) phoneno, transdate, amount, remark FROM memberledger').run(),
-      request('SELECT TOP (1000) period, openbalance, Debitbalance, Creditbalance, Netbalance FROM monthlysummary').run(),
-      request('SELECT TOP (1000) docdate, project, remarks, amount FROM ocdaexpenses').run(),
-      request('SELECT TOP (1000) expscode, expsdesc FROM Stdxpenses').run()
+      request(
+        "SELECT phoneno, transdate, amount, remark FROM memberledger LIMIT 1000",
+      ).run(),
+      request(
+        "SELECT period, openbalance, Debitbalance, Creditbalance, Netbalance FROM monthlysummary LIMIT 1000",
+      ).run(),
+      request(
+        "SELECT docdate, project, remarks, amount FROM ocdaexpenses LIMIT 1000",
+      ).run(),
+      request("SELECT expscode, expsdesc FROM stdxpenses LIMIT 1000").run(),
     ]);
 
     res.json({
       ledger: ledger.recordset,
       summary: summary.recordset,
       expenses: expenses.recordset,
-      std: std.recordset
+      std: std.recordset,
     });
   } catch (err) {
-    console.error('Dashboard Error:', err);
-    res.status(500).json({ message: 'Server error' });
+    console.error("Dashboard Error:", err);
+    res.status(500).json({ message: "Server error" });
   }
 });
 
-
-  // GET /admin/memberledgerfor reports
-router.get('/memberledger', verifyToken, async (req, res) => {
+// GET /admin/memberledgerfor reports
+router.get("/memberledger", async (req, res) => {
   try {
     const result = await request(`
       SELECT 
+        id,
         phoneno, 
         DATE_FORMAT(transdate, '%Y-%m-%d') AS transdate,
         amount, 
         remark, 
-        DATE_FORMAT(paydate, '%Y-%m-%d') AS paydate
+        DATE_FORMAT(paydate, '%Y-%m-%d') AS paydate,
+        comment
       FROM memberledger
       ORDER BY transdate DESC
     `).run();
-    
+
     res.json(result.recordset);
   } catch (err) {
-    console.error('Error fetching member ledger:', err);
-    res.status(500).json({ error: 'Failed to fetch member ledger' });
+    console.error("Error fetching member ledger:", err);
+    res.status(500).json({ error: "Failed to fetch member ledger" });
   }
 });
 
-  //for screen D
-router.get('/member-recordledger', verifyToken, async (req, res) => {
-    const { from, to } = req.query;
+//for screen D
+router.get("/member-recordledger", async (req, res) => {
+  const { from, to } = req.query;
 
-    if (!from || !to) {
-        return res.status(400).json({ message: 'Both "from" and "to" dates are required.' });
-    }
+  if (!from || !to) {
+    return res
+      .status(400)
+      .json({ message: 'Both "from" and "to" dates are required.' });
+  }
 
-    // Optional: Basic date validation
-    // Date.parse handles various valid date string formats (e.g., YYYY-MM-DD, ISO 8601)
-    if (isNaN(Date.parse(from)) || isNaN(Date.parse(to))) {
-        return res.status(400).json({ message: 'Invalid date format. Please use YYYY-MM-DD.' });
-    }
+  // Optional: Basic date validation
+  // Date.parse handles various valid date string formats (e.g., YYYY-MM-DD, ISO 8601)
+  if (isNaN(Date.parse(from)) || isNaN(Date.parse(to))) {
+    return res
+      .status(400)
+      .json({ message: "Invalid date format. Please use YYYY-MM-DD." });
+  }
 
-    try {
-        const result = await request(`
+  try {
+    const result = await request(`
             SELECT 
+                id,
                 phoneno, 
                 transdate, 
                 amount, 
                 remark, 
-                paydate 
+                paydate,
+                comment
             FROM memberledger
             WHERE 
                 paydate >= @from 
                 AND paydate < DATE_ADD(@to, INTERVAL 1 DAY)
             ORDER BY paydate DESC
         `)
-        .inputs({ from, to }) 
-        .run();
+      .inputs({ from, to })
+      .run();
 
-        res.json(result.recordset);
-    } catch (err) {
-        console.error('Member Ledger fetch error:', err);
-        res.status(500).json({ message: 'Server error: Failed to retrieve ledger records.' });
-    }
-});
-
-  // GET /admin/monthlysummary
-router.get('/monthlysummary', verifyToken, async (req, res) => {
-  try {
-    const result = await request('SELECT period, openbalance, Debitbalance, Creditbalance, Netbalance FROM monthlysummary').run();
     res.json(result.recordset);
   } catch (err) {
-    console.error('Error fetching monthly summary:', err);
-    res.status(500).json({ error: 'Failed to fetch monthly summary' });
+    console.error("Member Ledger fetch error:", err);
+    res
+      .status(500)
+      .json({ message: "Server error: Failed to retrieve ledger records." });
   }
 });
 
-  // GET /admin/ocdaexpenses
-router.get('/ocdaexpenses', verifyToken, async (req, res) => {
+// GET /admin/monthlysummary
+router.get("/monthlysummary", async (req, res) => {
   try {
-    const result = await request('SELECT docdate, project, remarks, voucher, amount FROM ocdaexpenses').run();
+    const result = await request(
+      "SELECT period, openbalance, Debitbalance, Creditbalance, Netbalance FROM monthlysummary ORDER BY period DESC",
+    ).run();
     res.json(result.recordset);
   } catch (err) {
-    console.error('Error fetching OCDA expenses:', err);
-    res.status(500).json({ error: 'Failed to fetch OCDA expenses' });
+    console.error("Error fetching monthly summary:", err);
+    res.status(500).json({ error: "Failed to fetch monthly summary" });
+  }
+});
+
+// GET /admin/ocdaexpenses
+router.get("/ocdaexpenses", async (req, res) => {
+  try {
+    const result = await request(
+      "SELECT docdate, project, remarks, voucher, amount FROM ocdaexpenses",
+    ).run();
+    res.json(result.recordset);
+  } catch (err) {
+    console.error("Error fetching OCDA expenses:", err);
+    res.status(500).json({ error: "Failed to fetch OCDA expenses" });
   }
 });
 
 // GET /admin/stdxpenses
-router.get('/stdxpenses', verifyToken, async (req, res) => {
+router.get("/stdxpenses", async (req, res) => {
   try {
-    const result = await request('SELECT expscode, expsdesc FROM stdxpenses').run();
+    const result = await request(
+      "SELECT expscode, expsdesc FROM stdxpenses",
+    ).run();
     res.json(result.recordset);
   } catch (err) {
-    console.error('Error fetching standard expenses:', err);
-    res.status(500).json({ error: 'Failed to fetch standard expenses' });
+    console.error("Error fetching standard expenses:", err);
+    res.status(500).json({ error: "Failed to fetch standard expenses" });
   }
 });
 
 // GET /admin/incomeclassifications
-router.get('/incomeclass', verifyToken, async (req, res) => {
+router.get("/incomeclass", async (req, res) => {
   try {
-    const result = await request('SELECT incomecode, incomedesc FROM incomeclassification').run();
+    const result = await request(
+      "SELECT incomecode, incomedesc FROM incomeclassification",
+    ).run();
     res.json(result.recordset);
   } catch (err) {
-    console.error('Error fetching income classifications:', err);
-    res.status(500).json({ error: 'Failed to fetch income classifications' });
+    console.error("Error fetching income classifications:", err);
+    res.status(500).json({ error: "Failed to fetch income classifications" });
   }
 });
 
-
 // create new member
-router.post('/createmember', verifyToken, async (req, res) => {
-    try {
-        const {
-            PhoneNumber, phoneno2, Surname, othernames, Title, HonTitle, Sex,
-            Quarters, Ward, State, Town, DOB, Qualifications, Profession,
-            exitdate, Password, email
-        } = req.body;
+router.post("/createmember", async (req, res) => {
+  try {
+    const problem = memberProblem(req.body, { creating: true });
+    if (problem) return res.status(400).json({ message: problem });
+    const {
+      PhoneNumber,
+      phoneno2,
+      Surname,
+      othernames,
+      Title,
+      HonTitle,
+      Sex,
+      Quarters,
+      Ward,
+      State,
+      Town,
+      DOB,
+      Qualifications,
+      Profession,
+      exitdate,
+      Password,
+      email,
+    } = req.body;
 
-        // Helper function to convert empty strings to null
-        const clean = val => (val?.trim() === '' ? null : val);
+    // Helper function to convert empty strings to null
+    const clean = (val) => (val == null || text(val) === "" ? null : text(val));
 
-        // Prepare the inputs object with cleaned values
-        const memberInputs = {
-            PhoneNumber: clean(PhoneNumber), 
-            phoneno2: clean(phoneno2),
-            email: clean(email),
-            Password: clean(Password), 
-            Surname: clean(Surname),
-            othernames: clean(othernames),
-            Title: clean(Title),
-            HonTitle: clean(HonTitle),
-            Sex: clean(Sex),
-            Quarters: clean(Quarters),
-            Ward: clean(Ward),
-            State: clean(State),
-            Town: clean(Town),
-            DOB: DOB, 
-            Qualifications: clean(Qualifications),
-            Profession: clean(Profession),
-            exitdate: exitdate || '', 
-            CreatedAt: new Date(), 
-            createdby: req.adminId 
-        };
+    // Prepare the inputs object with cleaned values
+    const memberInputs = {
+      PhoneNumber: normalisePhone(PhoneNumber),
+      phoneno2: clean(phoneno2),
+      email: clean(email),
+      Password: clean(Password) ? await hashPassword(clean(Password)) : null,
+      Surname: clean(Surname),
+      othernames: clean(othernames),
+      Title: clean(Title),
+      HonTitle: clean(HonTitle),
+      Sex: clean(Sex),
+      Quarters: clean(Quarters),
+      Ward: clean(Ward),
+      State: clean(State),
+      Town: clean(Town),
+      DOB: clean(DOB),
+      Qualifications: clean(Qualifications),
+      Profession: clean(Profession),
+      exitdate: clean(exitdate),
+      CreatedAt: new Date(),
+      createdby: req.admin.id,
+    };
 
-        await request(`
+    await request(`
             INSERT INTO members (
                 PhoneNumber, phoneno2, Surname, othernames, Title, HonTitle, Sex,
                 Quarters, Ward, State, Town, DOB, Qualifications, Profession,
@@ -380,101 +375,120 @@ router.post('/createmember', verifyToken, async (req, res) => {
                 @exitdate, @Password, @CreatedAt, @email, @createdby
             )
         `)
-        .inputs(memberInputs) // Pass the entire inputs object
-        .run();
+      .inputs(memberInputs) // Pass the entire inputs object
+      .run();
 
-        res.status(201).json({ message: 'Member created successfully' });
-
-    } catch (err) {
-        console.error('Create Member Error:', err);
-        // Check for specific error types if needed (e.g., duplicate key error)
-        if (err.code === 'ER_DUP_ENTRY' || err.message.includes('Duplicate entry')) { // Example for MySQL duplicate entry error
-            return res.status(409).json({ message: 'A member with this phone number already exists.' });
-        }
-        res.status(500).json({ message: 'Server error: Failed to create member.' });
+    res.status(201).json({ message: "Member created successfully" });
+  } catch (err) {
+    console.error("Create Member Error:", err);
+    // Check for specific error types if needed (e.g., duplicate key error)
+    if (
+      err.code === "ER_DUP_ENTRY" ||
+      err.message.includes("Duplicate entry")
+    ) {
+      // Example for MySQL duplicate entry error
+      return res
+        .status(409)
+        .json({ message: "A member with this phone number already exists." });
     }
+    res.status(500).json({ message: "Server error: Failed to create member." });
+  }
 });
 
 // Gemerate Monthly Summary
-router.post('/generate-summary', verifyToken, async (req, res) => {
+router.post('/generate-summary', async (req, res) => {
   try {
     const { year, month } = req.body;
-    const paddedMonth = month.padStart(2, '0');
-    const period = `${year}${paddedMonth}`; // e.g., 202406
+    const paddedMonth = text(month).padStart(2, '0');
+    if (!/^\d{4}$/.test(text(year)) || !/^(0[1-9]|1[0-2])$/.test(paddedMonth)) return res.status(400).json({ message: 'Choose a month and a year.' });
+    const period = `${year}${paddedMonth}`; // e.g., 202407
 
-    // Get today's date
+    // Prevent summaries for current or future months
     const now = new Date();
-    const thisMonth = now.getMonth() + 1;
-    const thisYear = now.getFullYear();
-    let lastMonth = thisMonth - 1;
-    let lastMonthYear = thisYear;
+    const currentPeriod = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
 
-    if (lastMonth === 0) {
-      lastMonth = 12;
-      lastMonthYear--;
+    if (parseInt(period) >= parseInt(currentPeriod)) {
+      return res.status(400).json({ message: 'You can only generate summaries for completed months.' });
     }
 
-    const lastPeriod = `${lastMonthYear}${String(lastMonth).padStart(2, '0')}`;
+    // Fetch the earliest recorded period
+    const firstEntry = await request(`
+      SELECT MIN(DATE_FORMAT(transdate, '%Y%m')) AS firstPeriod
+      FROM memberledger
+    `).run();
+    const startPeriod = firstEntry.recordset[0].firstPeriod;
 
-    // Only allow summaries for past months
-    if (parseInt(period) > parseInt(lastPeriod)) {
-      return res.status(400).json({ message: 'You can only generate summary for the previous or earlier months.' });
+    // Fetch all existing summary periods
+    const existing = await request(`
+      SELECT period FROM monthlysummary
+    `).run();
+    const existingPeriods = new Set(existing.recordset.map(r => r.period));
+
+    // Generate all expected periods from startPeriod to the target period (exclusive)
+    const missing = [];
+    let cursor = startPeriod;
+    while (cursor < period) {
+      if (!existingPeriods.has(cursor)) {
+        missing.push(cursor);
+      }
+      // Advance cursor to next month
+      let y = parseInt(cursor.substring(0, 4));
+      let m = parseInt(cursor.substring(4, 6));
+      m++;
+      if (m === 13) { m = 1; y++; }
+      cursor = `${y}${String(m).padStart(2, '0')}`;
     }
 
-    // Check if summary already exists
+    if (missing.length > 0) {
+      return res.status(400).json({
+        message: `You must first generate summary for previous period(s): ${missing.join(', ')}`
+      });
+    }
+
+    // Check if summary for this period already exists
     const exists = await request('SELECT 1 FROM monthlysummary WHERE period = @period')
-      .inputs({ period })
-      .run();
-
+      .inputs({ period }).run();
     if (exists.recordset.length > 0) {
       return res.status(409).json({ message: `Summary for ${period} already exists.` });
     }
 
-    // 💳 Total Credit (inflows)
-    const creditResult = await request(`
-      SELECT IFNULL(SUM(amount), 0) AS totalCredit
-      FROM memberledger
-      WHERE DATE_FORMAT(transdate, '%Y%m') = @period
-    `).inputs({ period }).run();
-
-    const totalCredit = creditResult.recordset[0].totalCredit;
-
-    // 💸 Total Debit (expenses)
+    // Debit from memberledger (inflow)
     const debitResult = await request(`
       SELECT IFNULL(SUM(amount), 0) AS totalDebit
+      FROM memberledger
+      WHERE DATE_FORMAT(paydate, '%Y%m') = @period
+    `).inputs({ period }).run();
+    const Debitbalance = parseFloat(debitResult.recordset[0].totalDebit || 0);
+
+    // Credit from ocdaexpenses (outflow)
+    const creditResult = await request(`
+      SELECT IFNULL(SUM(amount), 0) AS totalCredit
       FROM ocdaexpenses
       WHERE DATE_FORMAT(docdate, '%Y%m') = @period
     `).inputs({ period }).run();
+    const Creditbalance = parseFloat(creditResult.recordset[0].totalCredit || 0);
 
-    const totalDebit = debitResult.recordset[0].totalDebit;
-
-    // 🧾 Get previous balance
-    const prev = await request(`
-      SELECT Netbalance AS prevNet
+    // Previous balance
+    const previousBalance = await request(`
+      SELECT Netbalance
       FROM monthlysummary
       WHERE period < @period
       ORDER BY period DESC
       LIMIT 1
     `).inputs({ period }).run();
+    const openbalance = previousBalance.recordset.length > 0
+      ? parseFloat(previousBalance.recordset[0].Netbalance)
+      : 0;
 
-    const prevNet = prev.recordset.length > 0 ? prev.recordset[0].prevNet : 0;
+    const Netbalance = openbalance + Debitbalance - Creditbalance;
 
-    const Netbalance = prevNet + totalCredit - totalDebit;
-
-    // 💾 Save new summary
+    // Insert new summary
     await request(`
       INSERT INTO monthlysummary (period, openbalance, Debitbalance, Creditbalance, Netbalance)
       VALUES (@period, @openbalance, @Debitbalance, @Creditbalance, @Netbalance)
-    `).inputs({
-      period,
-      openbalance: prevNet,
-      Debitbalance: totalCredit, // Your original code swapped these
-      Creditbalance: totalDebit,
-      Netbalance
-    }).run();
+    `).inputs({ period, openbalance, Debitbalance, Creditbalance, Netbalance }).run();
 
-    // ✅ Fetch & return inserted summary
-    const summaryResult = await request(`
+    const summary = await request(`
       SELECT period, openbalance, Debitbalance, Creditbalance, Netbalance
       FROM monthlysummary
       WHERE period = @period
@@ -482,7 +496,7 @@ router.post('/generate-summary', verifyToken, async (req, res) => {
 
     res.status(201).json({
       message: 'Monthly summary saved',
-      summary: summaryResult.recordset[0]
+      summary: summary.recordset[0]
     });
 
   } catch (err) {
@@ -492,9 +506,8 @@ router.post('/generate-summary', verifyToken, async (req, res) => {
 });
 
 //show list of members
-router.get('/members', verifyToken, async (req, res) => {
+router.get("/members", async (req, res) => {
   try {
-    
     const result = await request(`
         SELECT 
           PhoneNumber, Surname, othernames, Title, Sex, Quarters, Ward, 
@@ -504,229 +517,317 @@ router.get('/members', verifyToken, async (req, res) => {
       `).run();
     res.json(result.recordset);
   } catch (err) {
-    console.error('Fetch members Error:', err);
-    res.status(500).json({ message: 'Failed to fetch members' });
+    console.error("Fetch members Error:", err);
+    res.status(500).json({ message: "Failed to fetch members" });
   }
 });
 
-
 // Delete members
-router.delete('/member/:phone', verifyToken, async (req, res) => {
+router.delete("/member/:phone", async (req, res) => {
   try {
     const PhoneNumber = req.params.phone;
 
-    const result = await request('DELETE FROM members WHERE PhoneNumber = @PhoneNumber')
+    const result = await request(
+      "DELETE FROM members WHERE PhoneNumber = @PhoneNumber",
+    )
       .inputs({ PhoneNumber })
       .run();
 
     if (result.rowsAffected[0] === 0) {
-      return res.status(404).json({ message: 'Member not found' });
+      return res.status(404).json({ message: "Member not found" });
     }
 
-    res.json({ message: 'Member deleted successfully' });
+    res.json({ message: "Member deleted successfully" });
   } catch (err) {
-    console.error('Delete Member Error:', err);
-    res.status(500).json({ message: 'Server error' });
+    console.error("Delete Member Error:", err);
+    res.status(500).json({ message: "Server error" });
   }
 });
 
-
 // GET single member
-router.get('/member/:phone', verifyToken, async (req, res) => {
+router.get("/member/:phone", async (req, res) => {
   try {
     const PhoneNumber = req.params.phone;
-    const result = await request('SELECT * FROM members WHERE PhoneNumber = @PhoneNumber')
-      .inputs({PhoneNumber})
+    const result = await request(
+      "SELECT * FROM members WHERE PhoneNumber = @PhoneNumber",
+    )
+      .inputs({ PhoneNumber })
       .run();
 
-    if (result.recordset.length === 0) return res.status(404).json({ message: 'Member not found' });
-    res.json(result.recordset[0]);
+    if (result.recordset.length === 0)
+      return res.status(404).json({ message: "Member not found" });
+    const { Password, password, ...member } = result.recordset[0];
+    res.json(member);
   } catch (err) {
     console.error(err);
-    res.status(500).json({ message: 'Error fetching member' });
+    res.status(500).json({ message: "Error fetching member" });
   }
 });
 
 // PUT update member
-router.put('/member/:phone', verifyToken, async (req, res) => {
-    try {
-        const { phone: oldPhoneNumber } = req.params; // Get phone from URL parameter
+router.put("/member/:phone", async (req, res) => {
+  try {
+    const { phone: oldPhoneNumber } = req.params; // Get phone from URL parameter
+    const problem = memberProblem(req.body);
+    if (problem) return res.status(400).json({ message: problem });
 
-        // 1. Get the existing member
-        // Corrected usage: .run() is a method, not a property
-        const existingResult = await request('SELECT * FROM members WHERE PhoneNumber = @oldPhoneNumber')
-            .inputs({ oldPhoneNumber })
-            .run();
+    // 1. Get the existing member
+    // Corrected usage: .run() is a method, not a property
+    const existingResult = await request(
+      "SELECT * FROM members WHERE PhoneNumber = @oldPhoneNumber",
+    )
+      .inputs({ oldPhoneNumber })
+      .run();
 
-        if (existingResult.recordset.length === 0) {
-            return res.status(404).json({ message: 'Member not found.' });
+    if (existingResult.recordset.length === 0) {
+      return res.status(404).json({ message: "Member not found." });
+    }
+    const existingMember = existingResult.recordset[0];
+
+    // 2. Define fields to be updated and merge data
+    const fieldsToUpdate = [
+      "PhoneNumber",
+      "phoneno2",
+      "Surname",
+      "othernames",
+      "Title",
+      "HonTitle",
+      "Sex",
+      "Quarters",
+      "Ward",
+      "State",
+      "Town",
+      "DOB",
+      "Qualifications",
+      "Profession",
+      "exitdate",
+      "Password",
+      "email",
+    ];
+
+    const updatedInputs = {};
+
+    fieldsToUpdate.forEach((field) => {
+      // Password: blank means "keep the current one"; anything else is hashed below
+      if (field === "Password") {
+        updatedInputs.Password = existingMember.Password;
+        return;
+      }
+      // Check if the field is present in req.body
+      if (req.body[field] !== undefined) {
+        // If it's a date field and the value is an empty string, set to null
+        if (
+          (field === "DOB" || field === "exitdate") &&
+          req.body[field] === ""
+        ) {
+          updatedInputs[field] = null;
+        } else {
+          // Otherwise, use the value from req.body
+          updatedInputs[field] = req.body[field];
         }
-        const existingMember = existingResult.recordset[0];
+      } else {
+        // If not in req.body, retain the existing value from the database
+        updatedInputs[field] = existingMember[field];
+      }
+    });
 
-        // 2. Define fields to be updated and merge data
-        const fieldsToUpdate = [
-            'PhoneNumber', 'phoneno2', 'Surname', 'othernames', 'Title', 'HonTitle', 'Sex',
-            'Quarters', 'Ward', 'State', 'Town', 'DOB', 'Qualifications',
-            'Profession', 'exitdate', 'Password', 'email'
-        ];
+    if (typeof req.body.Password === "string" && req.body.Password.trim() !== "") {
+      updatedInputs.Password = await hashPassword(req.body.Password.trim());
+    }
 
-        const updatedInputs = {};
+    // Ensure the PhoneNumber for the WHERE clause is correctly set
+    // If PhoneNumber is being updated, use the new one for the UPDATE statement's SET clause,
+    // but always use oldPhoneNumber for the WHERE clause.
+    updatedInputs.oldPhoneNumber = oldPhoneNumber; // Parameter for the WHERE clause
 
-        fieldsToUpdate.forEach(field => {
-            // Check if the field is present in req.body
-            if (req.body[field] !== undefined) {
-                // If it's a date field and the value is an empty string, set to null
-                if ((field === 'DOB' || field === 'exitdate') && req.body[field] === '') {
-                    updatedInputs[field] = null;
-                } else {
-                    // Otherwise, use the value from req.body
-                    updatedInputs[field] = req.body[field];
-                }
-            } else {
-                // If not in req.body, retain the existing value from the database
-                updatedInputs[field] = existingMember[field];
-            }
-        });
+    // 3. Construct the UPDATE query
+    const setClauses = fieldsToUpdate
+      .map((field) => `${field}=@${field}`)
+      .join(", ");
 
-        // Ensure the PhoneNumber for the WHERE clause is correctly set
-        // If PhoneNumber is being updated, use the new one for the UPDATE statement's SET clause,
-        // but always use oldPhoneNumber for the WHERE clause.
-        updatedInputs.oldPhoneNumber = oldPhoneNumber; // Parameter for the WHERE clause
-
-        // 3. Construct the UPDATE query
-        const setClauses = fieldsToUpdate.map(field => `${field}=@${field}`).join(', ');
-
-        const updateQuery = `
+    const updateQuery = `
             UPDATE members SET
                 ${setClauses}
             WHERE PhoneNumber = @oldPhoneNumber
         `;
 
-        // 4. Execute the update
-        await request(updateQuery)
-            .inputs(updatedInputs) // Pass the merged inputs
-            .run();
+    // 4. Execute the update
+    await request(updateQuery)
+      .inputs(updatedInputs) // Pass the merged inputs
+      .run();
+    // A new password signs the member out everywhere
+    if (updatedInputs.Password !== existingMember.Password) await memberSessions.passwordChanged(existingMember.Id);
 
-        res.json({ message: 'Member updated successfully.' });
-
-    } catch (err) {
-        console.error('Update member error:', err);
-        res.status(500).json({ message: 'Failed to update member.' });
-    }
+    res.json({ message: "Member updated successfully." });
+  } catch (err) {
+    console.error("Update member error:", err);
+    res.status(500).json({ message: "Failed to update member." });
+  }
 });
-
 
 // POST: Add Ledger Entry
-router.post('/ledger-entry/:phoneno', verifyToken, async (req, res) => {
+router.post("/ledger-entry/:phoneno", async (req, res) => {
   const { phoneno } = req.params;
-  const { transdate, amount, remark } = req.body;
-  
+  const { transdate, amount, remark, comment } = req.body;
+
   try {
     // First, check if the phone number exists in the members table
-    const memberCheck = await request(`SELECT PhoneNumber FROM members WHERE PhoneNumber = @phoneno`)
-      .inputs({phoneno})
+    const memberCheck = await request(
+      `SELECT PhoneNumber FROM members WHERE PhoneNumber = @phoneno`,
+    )
+      .inputs({ phoneno })
       .run();
-    
+
     // If no member found with this phone number
     if (memberCheck.recordset.length === 0) {
-      return res.status(400).json({ 
-        field: 'phoneno',
-        message: 'Member does not exist'
+      return res.status(400).json({
+        field: "phoneno",
+        message: "Member does not exist",
       });
     }
-    
+
     // If member exists, proceed with ledger entry
-    await request(`INSERT INTO memberledger(phoneno, transdate, amount, remark, paydate, created_by)
-      VALUES (@phoneno, @transdate, @amount, @remark, CURRENT_DATE, @created_by)`)
-      .inputs({phoneno, transdate, amount, remark, created_by: req.adminId})
+    await request(`INSERT INTO memberledger(phoneno, transdate, amount, remark, paydate, created_by, comment)
+      VALUES (@phoneno, @transdate, @amount, @remark, CURRENT_DATE, @created_by, @comment)`)
+      .inputs({ phoneno, transdate, amount, remark, created_by: req.admin.id, comment: comment || '' })
       .run();
-      
-    res.status(200).json({ message: 'Ledger entry recorded successfully' });
-    
+
+    res.status(200).json({ message: "Ledger entry recorded successfully" });
   } catch (err) {
-    console.error('Ledger operation error:', err);
-    res.status(500).json({ message: 'Failed to record ledger entry' });
+    console.error("Ledger operation error:", err);
+    res.status(500).json({ message: "Failed to record ledger entry" });
   }
 });
 
-// GET: Ledger Entries
-router.get('/api/ledger-entry/:phoneno', verifyToken, async (req, res) => {
+// PUT: Edit Ledger Entry
+router.put("/ledger-entry/:id", async (req, res) => {
+  const { id } = req.params;
+  const { transdate, amount, remark } = req.body;
+
+  if (!transdate || amount == null || !remark) {
+    return res.status(400).json({ message: "All fields are required" });
+  }
+
+  try {
+    const result = await request(`
+      UPDATE memberledger
+      SET transdate = @transdate, amount = @amount, remark = @remark
+      WHERE id = @id
+    `)
+      .inputs({ id, transdate, amount, remark })
+      .run();
+
+    if (result.rowsAffected[0] === 0) {
+      return res.status(404).json({ message: "Ledger entry not found" });
+    }
+
+    res.json({ message: "Ledger entry updated successfully" });
+  } catch (err) {
+    console.error("Ledger update error:", err);
+    res.status(500).json({ message: "Failed to update ledger entry" });
+  }
+});
+
+// DELETE: Delete Ledger Entry
+router.delete("/ledger-entry/:id", async (req, res) => {
+  const { id } = req.params;
+
+  try {
+    const result = await request(`DELETE FROM memberledger WHERE id = @id`)
+      .inputs({ id })
+      .run();
+
+    if (result.rowsAffected[0] === 0) {
+      return res.status(404).json({ message: "Ledger entry not found" });
+    }
+
+    res.json({ message: "Ledger entry deleted successfully" });
+  } catch (err) {
+    console.error("Ledger delete error:", err);
+    res.status(500).json({ message: "Failed to delete ledger entry" });
+  }
+});
+
+// GET all ledger entries for a member (for receipts management screen)
+router.get("/ledger-entries/:phoneno", async (req, res) => {
   const { phoneno } = req.params;
   try {
-    const result = await request(`SELECT 
-              amount, 
-              FORMAT(transdate, 'yyyy-MM-dd') AS transdate,
-              amount, 
-              remark, 
-              FORMAT(paydate, 'yyyy-MM-dd') AS paydate
-            FROM memberledger
-            WHERE phoneno = @phoneno 
-            ORDER BY transdate DESC`)
-    .inputs({phoneno})
-    .run();
-    res.send(result.recordset);
+    const result = await request(`
+      SELECT id, phoneno, DATE_FORMAT(transdate, '%Y-%m-%d') AS transdate,
+             amount, remark, DATE_FORMAT(paydate, '%Y-%m-%d') AS paydate
+      FROM memberledger
+      WHERE phoneno = @phoneno
+      ORDER BY transdate DESC
+    `)
+      .inputs({ phoneno })
+      .run();
+    res.json(result.recordset);
   } catch (err) {
-    console.error(err);
-    res.status(500).send({ error: 'Could not fetch ledger entries' });
+    console.error("Fetch ledger entries error:", err);
+    res.status(500).json({ message: "Failed to fetch ledger entries" });
   }
 });
 
-// Add Expense 
-router.post('/ocdaexpenses', verifyToken, async (req, res) => {
+// Add Expense
+router.post("/ocdaexpenses", async (req, res) => {
   try {
     const { docdate, project, amount, remarks, voucher } = req.body;
 
     if (!docdate || !project || amount == null || !remarks) {
-      return res.status(400).json({ error: 'All fields are required' });
+      return res.status(400).json({ error: "All fields are required" });
     }
 
     const result = await request(`
       INSERT INTO ocdaexpenses (docdate, project, remarks, amount, voucher, created_by)
       VALUES (@docdate, @project, @remarks, @amount, @voucher, @created_by)
     `)
-    .inputs({ docdate, project, remarks, amount, voucher, created_by: req.adminId })
-    .run();
+      .inputs({
+        docdate,
+        project,
+        remarks,
+        amount,
+        voucher,
+        created_by: req.admin.id,
+      })
+      .run();
 
     res.status(201).json({
       success: true,
-      message: 'OCDA expense recorded successfully',
-      rowsAffected: result.rowsAffected[0]
+      message: "OCDA expense recorded successfully",
+      rowsAffected: result.rowsAffected[0],
     });
   } catch (err) {
-    console.error('OCDA Expense Error:', err);
-    res.status(500).json({ error: 'Failed to save OCDA expense' });
+    console.error("OCDA Expense Error:", err);
+    res.status(500).json({ error: "Failed to save OCDA expense" });
   }
 });
 
-
 // GET: Populate dropdowns
-router.get('/enquiry/options', verifyToken, async (req, res) => {
-    try {
-        // Use the 'request' from your db-wrapper
-        const [membersResult, wardsResult, quartersResult] = await Promise.all([
-            request("SELECT PhoneNumber, CONCAT(Surname, ' ', othernames) AS fullname FROM members").run(),
-            request("SELECT DISTINCT Ward FROM members WHERE Ward IS NOT NULL AND Ward <> ''").run(),
-            request("SELECT DISTINCT Quarters FROM members WHERE Quarters IS NOT NULL AND Quarters <> ''").run()
-        ]);
+router.get("/enquiry/options", async (req, res) => {
+  try {
+    // Use the 'request' from your db-wrapper
+    const [membersResult, wardsResult, quartersResult] = await Promise.all([
+      request(
+        "SELECT PhoneNumber, CONCAT(IFNULL(Title,''), ' ', Surname, ' ', othernames) AS fullname FROM members",
+      ).run(),
+      request(
+        "SELECT DISTINCT Ward FROM members WHERE Ward IS NOT NULL AND Ward <> ''",
+      ).run(),
+      request(
+        "SELECT DISTINCT Quarters FROM members WHERE Quarters IS NOT NULL AND Quarters <> ''",
+      ).run(),
+    ]);
 
-        res.json({
-            members: membersResult.recordset,
-            wards: wardsResult.recordset.map(w => w.Ward),
-            quarters: quartersResult.recordset.map(q => q.Quarters)
-        });
-    } catch (err) {
-        console.error('Dropdown Option Error:', err);
-        res.status(500).json({ message: 'Failed to load options' });
-    }
+    res.json({
+      members: membersResult.recordset,
+      wards: wardsResult.recordset.map((w) => w.Ward),
+      quarters: quartersResult.recordset.map((q) => q.Quarters),
+    });
+  } catch (err) {
+    console.error("Dropdown Option Error:", err);
+    res.status(500).json({ message: "Failed to load options" });
+  }
 });
-
-// Helper to apply optional date filters
-const whereDate = (dateField, start, end) => {
-  const clauses = [];
-  if (start) clauses.push(`${dateField} >= '${start}'`);
-  if (end) clauses.push(`${dateField} <= '${end}'`);
-  return clauses.length ? ' AND ' + clauses.join(' AND ') : '';
-};
 
 /**
  * Helper function to build date filter clauses and add parameters to inputs.
@@ -737,59 +838,61 @@ const whereDate = (dateField, start, end) => {
  * @returns {string} The SQL date filter clause (e.g., " AND column >= @start_column AND column <= @end_column").
  */
 
-
 function buildDateFilter(dateColumn, start, end, inputs) {
-    let clauses = [];
-    const paramNamePrefix = dateColumn.replace('.', '_'); // e.g., 'transdate' or 'l_transdate'
+  let clauses = [];
+  const paramNamePrefix = dateColumn.replace(".", "_"); // e.g., 'transdate' or 'l_transdate'
 
-    if (start) {
-        clauses.push(`${dateColumn} >= @start_${paramNamePrefix}`);
-        inputs[`start_${paramNamePrefix}`] = start;
-    }
-    if (end) {
-        clauses.push(`${dateColumn} <= @end_${paramNamePrefix}`);
-        inputs[`end_${paramNamePrefix}`] = end;
-    }
-    return clauses.length ? ` AND ${clauses.join(' AND ')}` : '';
+  if (start) {
+    clauses.push(`${dateColumn} >= @start_${paramNamePrefix}`);
+    inputs[`start_${paramNamePrefix}`] = start;
+  }
+  if (end) {
+    clauses.push(`${dateColumn} <= @end_${paramNamePrefix}`);
+    inputs[`end_${paramNamePrefix}`] = end;
+  }
+  return clauses.length ? ` AND ${clauses.join(" AND ")}` : "";
 }
 
-// Main Enquiry Endpoint 
-router.get('/enquiry', verifyToken, async (req, res) => {
-    const { type, param = 'ALL', mode = 'summary', start, end } = req.query;
+// Main Enquiry Endpoint
+router.get("/enquiry", async (req, res) => {
+  const { type, param = "ALL", mode = "summary", start, end } = req.query;
 
-    let summary = [];
-    let detail = [];
-    let inputs = {}; // Initialize inputs object for query parameters
+  let summary = [];
+  let detail = [];
+  let inputs = {}; // Initialize inputs object for query parameters
 
-    try {
-        // MEMBER
-        if (type === 'member') {
-            const dateFilter = buildDateFilter('l.transdate', start, end, inputs); // Pass inputs object
+  try {
+    // MEMBER
+    if (type === "member") {
+      const dateFilter = buildDateFilter("l.transdate", start, end, inputs); // Pass inputs object
 
-            if (param === 'ALL') {
-                // List all members with total transactions
-                const summaryQuery = `
+      if (param === "ALL") {
+        // List all members with total transactions
+        const summaryQuery = `
                     SELECT 
                         m.PhoneNumber, 
-                        CONCAT(m.Surname, ' ', m.othernames) AS fullname, 
+                        CONCAT(IFNULL(m.Title,''), ' ', m.Surname, ' ', m.othernames) AS fullname, 
                         COALESCE(SUM(l.amount), 0) AS total
                     FROM members m
                     LEFT JOIN memberledger l ON m.PhoneNumber = l.phoneno ${dateFilter}
                     GROUP BY m.PhoneNumber, m.Surname, m.othernames
                     ORDER BY fullname
                 `;
-                summary = (await request(summaryQuery).inputs(inputs).run()).recordset;
+        summary = (await request(summaryQuery).inputs(inputs).run()).recordset;
 
-                // Sum for ALL
-                const allTotal = summary.reduce((sum, row) => sum + Number(row.total), 0);
-                summary.push({ PhoneNumber: 'ALL', fullname: 'ALL', total: allTotal });
+        // Sum for ALL
+        const allTotal = summary.reduce(
+          (sum, row) => sum + Number(row.total),
+          0,
+        );
+        summary.push({ PhoneNumber: "ALL", fullname: "ALL", total: allTotal });
 
-                if (mode === 'detail') {
-                    // All member transactions (for right side)
-                    const detailQuery = `
+        if (mode === "detail") {
+          // All member transactions (for right side)
+          const detailQuery = `
                         SELECT 
                             l.phoneno, 
-                            CONCAT(m.Surname, ' ', m.othernames) AS fullname, 
+                            CONCAT(IFNULL(m.Title,''), ' ', m.Surname, ' ', m.othernames) AS fullname, 
                             DATE_FORMAT(l.transdate, '%Y-%m-%d') AS transdate, 
                             l.amount, 
                             l.remark
@@ -798,32 +901,34 @@ router.get('/enquiry', verifyToken, async (req, res) => {
                         WHERE 1=1 ${dateFilter}
                         ORDER BY l.phoneno, l.transdate DESC
                     `;
-                    detail = (await request(detailQuery).inputs(inputs).run()).recordset;
-                }
-            } else {
-                // Single member
-                const filterClause = `l.phoneno = @param`;
-                inputs.param = param; // Add param to inputs
+          detail = (await request(detailQuery).inputs(inputs).run()).recordset;
+        }
+      } else {
+        // Single member
+        const filterClause = `l.phoneno = @param`;
+        inputs.param = param; // Add param to inputs
 
-                const whereClause = `WHERE ${filterClause}${dateFilter}`;
+        const whereClause = `WHERE ${filterClause}${dateFilter}`;
 
-                if (mode === 'summary') {
-                    const summaryQuery = `
+        if (mode === "summary") {
+          const summaryQuery = `
                         SELECT 
                             l.phoneno, 
-                            CONCAT(m.Surname, ' ', m.othernames) AS fullname, 
+                            CONCAT(IFNULL(m.Title,''), ' ', m.Surname, ' ', m.othernames) AS fullname, 
                             SUM(l.amount) AS total
                         FROM memberledger l
                         LEFT JOIN members m ON l.phoneno = m.PhoneNumber
                         ${whereClause}
                         GROUP BY l.phoneno, m.Surname, m.othernames
                     `;
-                    summary = (await request(summaryQuery).inputs(inputs).run()).recordset;
-                } else { // mode === 'detail'
-                    const detailQuery = `
+          summary = (await request(summaryQuery).inputs(inputs).run())
+            .recordset;
+        } else {
+          // mode === 'detail'
+          const detailQuery = `
                         SELECT 
                             l.phoneno, 
-                            CONCAT(m.Surname, ' ', m.othernames) AS fullname, 
+                            CONCAT(IFNULL(m.Title,''), ' ', m.Surname, ' ', m.othernames) AS fullname, 
                             DATE_FORMAT(l.transdate, '%Y-%m-%d') AS transdate, 
                             l.amount, 
                             l.remark
@@ -832,24 +937,29 @@ router.get('/enquiry', verifyToken, async (req, res) => {
                         ${whereClause}
                         ORDER BY l.transdate DESC
                     `;
-                    detail = (await request(detailQuery).inputs(inputs).run()).recordset;
-                    summary = [{
-                        phoneno: param,
-                        fullname: detail[0]?.fullname || '',
-                        total: detail.reduce((sum, row) => sum + parseFloat(row.amount), 0)
-                    }];
-                }
-            }
+          detail = (await request(detailQuery).inputs(inputs).run()).recordset;
+          summary = [
+            {
+              phoneno: param,
+              fullname: detail[0]?.fullname || "",
+              total: detail.reduce(
+                (sum, row) => sum + parseFloat(row.amount),
+                0,
+              ),
+            },
+          ];
         }
+      }
+    }
 
-        // WARD
-        else if (type === 'ward') {
-            inputs = {}; // Reset inputs for new type
-            const dateFilter = buildDateFilter('l.transdate', start, end, inputs);
+    // WARD
+    else if (type === "ward") {
+      inputs = {}; // Reset inputs for new type
+      const dateFilter = buildDateFilter("l.transdate", start, end, inputs);
 
-            if (param === 'ALL') {
-                // List all wards with total transactions
-                const summaryQuery = `
+      if (param === "ALL") {
+        // List all wards with total transactions
+        const summaryQuery = `
                     SELECT 
                         m.Ward, 
                         COALESCE(SUM(l.amount), 0) AS total
@@ -859,22 +969,27 @@ router.get('/enquiry', verifyToken, async (req, res) => {
                     GROUP BY m.Ward
                     ORDER BY m.Ward
                 `;
-                summary = (await request(summaryQuery).inputs(inputs).run()).recordset;
+        summary = (await request(summaryQuery).inputs(inputs).run()).recordset;
 
-                // Sum for ALL
-                const allTotal = summary.reduce((sum, row) => sum + Number(row.total), 0);
-                summary.push({ Ward: 'ALL', total: allTotal });
+        // Sum for ALL
+        const allTotal = summary.reduce(
+          (sum, row) => sum + Number(row.total),
+          0,
+        );
+        summary.push({ Ward: "ALL", total: allTotal });
 
-                if (mode === 'detail') {
-                    // For each ward, list member transactions
-                    const wards = summary.filter(w => w.Ward !== 'ALL').map(w => w.Ward);
-                    for (const ward of wards) {
-                        // Create new inputs object for each iteration to avoid parameter clashes
-                        const iterationInputs = { ...inputs, ward: ward }; 
-                        const membersQuery = `
+        if (mode === "detail") {
+          // For each ward, list member transactions
+          const wards = summary
+            .filter((w) => w.Ward !== "ALL")
+            .map((w) => w.Ward);
+          for (const ward of wards) {
+            // Create new inputs object for each iteration to avoid parameter clashes
+            const iterationInputs = { ...inputs, ward: ward };
+            const membersQuery = `
                             SELECT 
                                 l.phoneno, 
-                                CONCAT(m.Surname, ' ', m.othernames) AS fullname, 
+                                CONCAT(IFNULL(m.Title,''), ' ', m.Surname, ' ', m.othernames) AS fullname, 
                                 DATE_FORMAT(l.transdate, '%Y-%m-%d') AS transdate, 
                                 l.amount, 
                                 l.remark
@@ -883,37 +998,35 @@ router.get('/enquiry', verifyToken, async (req, res) => {
                             WHERE m.Ward = @ward ${dateFilter}
                             ORDER BY l.phoneno, l.transdate DESC
                         `;
-                        const members = (await request(membersQuery).inputs(iterationInputs).run()).recordset;
-                        if (ward && members && members.length > 0) {
-                            detail.push({ ward, members });
-                        }
-                    }
-                }
-            } else {
-                // Single ward
-                inputs.param = param; // Add param to inputs
+            const members = (
+              await request(membersQuery).inputs(iterationInputs).run()
+            ).recordset;
+            if (ward && members && members.length > 0) {
+              detail.push({ ward, members });
+            }
+          }
+        }
+      } else {
+        // Single ward
+        inputs.param = param; // Add param to inputs
 
-                const memberListQuery = `SELECT PhoneNumber FROM members WHERE Ward = @param`;
-                const memberList = await request(memberListQuery).inputs(inputs).run();
-                const phones = memberList.recordset.map(m => `'${m.PhoneNumber}'`); // Keep single quotes for IN clause
-                
-                const phoneFilter = phones.length ? `l.phoneno IN (${phones.join(',')})` : '1=0';
-                const transFilter = `WHERE ${phoneFilter}${dateFilter}`; // dateFilter already starts with AND if present
+        const phoneFilter = "l.phoneno IN (SELECT PhoneNumber FROM members WHERE Ward = @param)";
+        const transFilter = `WHERE ${phoneFilter}${dateFilter}`; // dateFilter already starts with AND if present
 
-                const summaryQuery = `
+        const summaryQuery = `
                     SELECT 
                         @param AS Ward, 
                         SUM(l.amount) AS total
                     FROM memberledger l
                     ${transFilter}
                 `;
-                summary = (await request(summaryQuery).inputs(inputs).run()).recordset;
+        summary = (await request(summaryQuery).inputs(inputs).run()).recordset;
 
-                if (mode === 'detail') {
-                    const membersQuery = `
+        if (mode === "detail") {
+          const membersQuery = `
                         SELECT 
                             l.phoneno, 
-                            CONCAT(m.Surname, ' ', m.othernames) AS fullname, 
+                            CONCAT(IFNULL(m.Title,''), ' ', m.Surname, ' ', m.othernames) AS fullname, 
                             DATE_FORMAT(l.transdate, '%Y-%m-%d') AS transdate, 
                             l.amount, 
                             l.remark
@@ -922,20 +1035,21 @@ router.get('/enquiry', verifyToken, async (req, res) => {
                         ${transFilter}
                         ORDER BY l.phoneno, l.transdate DESC
                     `;
-                    const members = (await request(membersQuery).inputs(inputs).run()).recordset;
-                    detail = [{ ward: param, members }];
-                }
-            }
+          const members = (await request(membersQuery).inputs(inputs).run())
+            .recordset;
+          detail = [{ ward: param, members }];
         }
+      }
+    }
 
-        // QUARTER
-        else if (type === 'quarter') {
-            inputs = {}; // Reset inputs for new type
-            const dateFilter = buildDateFilter('l.transdate', start, end, inputs);
+    // QUARTER
+    else if (type === "quarter") {
+      inputs = {}; // Reset inputs for new type
+      const dateFilter = buildDateFilter("l.transdate", start, end, inputs);
 
-            if (param === 'ALL') {
-                // List all quarters with total transactions
-                const summaryQuery = `
+      if (param === "ALL") {
+        // List all quarters with total transactions
+        const summaryQuery = `
                     SELECT 
                         m.Quarters, 
                         COALESCE(SUM(l.amount), 0) AS total
@@ -945,29 +1059,36 @@ router.get('/enquiry', verifyToken, async (req, res) => {
                     GROUP BY m.Quarters
                     ORDER BY m.Quarters
                 `;
-                summary = (await request(summaryQuery).inputs(inputs).run()).recordset;
+        summary = (await request(summaryQuery).inputs(inputs).run()).recordset;
 
-                // Sum for ALL
-                const allTotal = summary.reduce((sum, row) => sum + Number(row.total), 0);
-                summary.push({ Quarters: 'ALL', total: allTotal });
+        // Sum for ALL
+        const allTotal = summary.reduce(
+          (sum, row) => sum + Number(row.total),
+          0,
+        );
+        summary.push({ Quarters: "ALL", total: allTotal });
 
-                if (mode === 'detail') {
-                    // For each quarter, list wards and under each ward, list member transactions
-                    const quarters = summary.filter(q => q.Quarters !== 'ALL').map(q => q.Quarters);
-                    for (const quarter of quarters) {
-                        const iterationInputs = { ...inputs, quarter: quarter }; // Create new inputs for iteration
-                        // Get wards in this quarter
-                        const wardsQuery = `SELECT DISTINCT Ward FROM members WHERE Quarters = @quarter`;
-                        const wardsResult = await request(wardsQuery).inputs(iterationInputs).run();
-                        const wards = wardsResult.recordset.map(w => w.Ward);
+        if (mode === "detail") {
+          // For each quarter, list wards and under each ward, list member transactions
+          const quarters = summary
+            .filter((q) => q.Quarters !== "ALL")
+            .map((q) => q.Quarters);
+          for (const quarter of quarters) {
+            const iterationInputs = { ...inputs, quarter: quarter }; // Create new inputs for iteration
+            // Get wards in this quarter
+            const wardsQuery = `SELECT DISTINCT Ward FROM members WHERE Quarters = @quarter`;
+            const wardsResult = await request(wardsQuery)
+              .inputs(iterationInputs)
+              .run();
+            const wards = wardsResult.recordset.map((w) => w.Ward);
 
-                        const wardsData = [];
-                        for (const ward of wards) {
-                            const nestedIterationInputs = { ...iterationInputs, ward: ward }; // Create new inputs for nested iteration
-                            const membersQuery = `
+            const wardsData = [];
+            for (const ward of wards) {
+              const nestedIterationInputs = { ...iterationInputs, ward: ward }; // Create new inputs for nested iteration
+              const membersQuery = `
                                 SELECT 
                                     l.phoneno, 
-                                    CONCAT(m.Surname, ' ', m.othernames) AS fullname, 
+                                    CONCAT(IFNULL(m.Title,''), ' ', m.Surname, ' ', m.othernames) AS fullname, 
                                     DATE_FORMAT(l.transdate, '%Y-%m-%d') AS transdate, 
                                     l.amount, 
                                     l.remark
@@ -976,120 +1097,118 @@ router.get('/enquiry', verifyToken, async (req, res) => {
                                 WHERE m.Ward = @ward AND m.Quarters = @quarter ${dateFilter}
                                 ORDER BY l.phoneno, l.transdate DESC
                             `;
-                            const members = (await request(membersQuery).inputs(nestedIterationInputs).run()).recordset;
-                            wardsData.push({ ward, members });
-                        }
-                        detail.push({ quarter, wards: wardsData });
-                    }
-                }
-            } else {
-                // Single quarter
-                inputs.param = param; // Add param to inputs
+              const members = (
+                await request(membersQuery).inputs(nestedIterationInputs).run()
+              ).recordset;
+              wardsData.push({ ward, members });
+            }
+            detail.push({ quarter, wards: wardsData });
+          }
+        }
+      } else {
+        // Single quarter
+        inputs.param = param; // Add param to inputs
 
-                const wardsQuery = `SELECT DISTINCT Ward FROM members WHERE Quarters = @param`;
-                const wardsResult = await request(wardsQuery).inputs(inputs).run();
-                const wards = wardsResult.recordset.map(w => w.Ward);
+        const wardsQuery = `SELECT DISTINCT Ward FROM members WHERE Quarters = @param`;
+        const wardsResult = await request(wardsQuery).inputs(inputs).run();
+        const wards = wardsResult.recordset.map((w) => w.Ward);
 
-                const phonesQuery = `SELECT PhoneNumber, Ward FROM members WHERE Quarters = @param`;
-                const phonesResult = await request(phonesQuery).inputs(inputs).run();
-                const phonesByWard = phonesResult.recordset.reduce((acc, row) => {
-                    acc[row.Ward] = acc[row.Ward] || [];
-                    acc[row.Ward].push(`'${row.PhoneNumber}'`);
-                    return acc;
-                }, {});
-
-                const allPhones = Object.values(phonesByWard).flat().join(',');
-                const phoneFilter = allPhones.length ? `phoneno IN (${allPhones})` : '1=0';
-
-                const summaryQuery = `
+        const summaryQuery = `
                     SELECT 
                         @param AS Quarter, 
-                        SUM(amount) AS total
-                    FROM memberledger
-                    WHERE ${phoneFilter}${dateFilter}
+                        SUM(l.amount) AS total
+                    FROM memberledger l
+                    WHERE l.phoneno IN (SELECT PhoneNumber FROM members WHERE Quarters = @param)${dateFilter}
                 `;
-                summary = (await request(summaryQuery).inputs(inputs).run()).recordset;
+        summary = (await request(summaryQuery).inputs(inputs).run()).recordset;
 
-                if (mode === 'detail') {
-                    const wardsData = [];
-                    for (const ward of wards) {
-                        const phones = phonesByWard[ward] || [];
-                        if (phones.length === 0) continue;
-
-                        // Get all transactions for this ward
-                        const membersQuery = `
+        if (mode === "detail") {
+          const wardsData = [];
+          for (const ward of wards) {
+            // Get all transactions for this ward
+            const membersQuery = `
                             SELECT 
                                 l.phoneno, 
-                                CONCAT(m.Surname, ' ', m.othernames) AS fullname, 
+                                CONCAT(IFNULL(m.Title,''), ' ', m.Surname, ' ', m.othernames) AS fullname, 
                                 DATE_FORMAT(l.transdate, '%Y-%m-%d') AS transdate, 
                                 l.amount, 
                                 l.remark
                             FROM memberledger l
                             LEFT JOIN members m ON l.phoneno = m.PhoneNumber
-                            WHERE l.phoneno IN (${phones.join(',')})${dateFilter}
+                            WHERE m.Quarters = @param AND m.Ward <=> @ward${dateFilter}
                             ORDER BY l.phoneno, l.transdate DESC
                         `;
-                        // Note: no specific @param for this query, as phones are directly inserted
-                        // but buildDateFilter adds its own date params.
-                        const nestedInputs = { ...inputs }; // Clone for nested scope
-                        const members = (await request(membersQuery).inputs(nestedInputs).run()).recordset;
-                        wardsData.push({ ward, members });
-                    }
-                    detail = [{ quarter: param, wards: wardsData }];
-                }
-            }
+            const nestedInputs = { ...inputs, ward };
+            const members = (
+              await request(membersQuery).inputs(nestedInputs).run()
+            ).recordset;
+            wardsData.push({ ward, members });
+          }
+          detail = [{ quarter: param, wards: wardsData }];
         }
+      }
+    }
 
-        // ACCOUNT
-        else if (type === 'account') {
-            inputs = {}; // Reset inputs for new type
-            // Note: Using `buildDateFilter` here with distinct parameter names for subqueries
-            const creditFilter = buildDateFilter('memberledger.transdate', start, end, inputs);
-            const debitFilter = buildDateFilter('ocdaexpenses.docdate', start, end, inputs);
+    // ACCOUNT
+    else if (type === "account") {
+      inputs = {}; // Reset inputs for new type
+      // Note: Using `buildDateFilter` here with distinct parameter names for subqueries
+      const creditFilter = buildDateFilter(
+        "memberledger.transdate",
+        start,
+        end,
+        inputs,
+      );
+      const debitFilter = buildDateFilter(
+        "ocdaexpenses.docdate",
+        start,
+        end,
+        inputs,
+      );
 
-            // Pass start/end directly for selection as well, if needed for display
-            inputs.StartDate = start || null; // Use null for non-existent dates instead of 'N/A' in SQL inputs
-            inputs.EndDate = end || null;
+      // Pass start/end directly for selection as well, if needed for display
+      inputs.StartDate = start || null; // Use null for non-existent dates instead of 'N/A' in SQL inputs
+      inputs.EndDate = end || null;
 
-            const accountQuery = `
+      const accountQuery = `
                 SELECT
                     @StartDate AS StartDate,
                     @EndDate AS EndDate,
                     (SELECT COALESCE(SUM(amount), 0) FROM memberledger WHERE 1=1 ${creditFilter}) AS TotalCredit,
                     (SELECT COALESCE(SUM(amount), 0) FROM ocdaexpenses WHERE 1=1 ${debitFilter}) AS TotalDebit
             `;
-            summary = (await request(accountQuery).inputs(inputs).run()).recordset;
-        }
-
-        return res.json({ summary, detail });
-    } catch (err) {
-        console.error('Enquiry Error:', err);
-        return res.status(500).json({ message: 'Failed to process enquiry' });
+      summary = (await request(accountQuery).inputs(inputs).run()).recordset;
     }
+
+    return res.json({ summary, detail });
+  } catch (err) {
+    console.error("Enquiry Error:", err);
+    return res.status(500).json({ message: "Failed to process enquiry" });
+  }
 });
 
 //Static Tables
-//  GET all 
-router.get('/static/:type', async (req, res) => {
+//  GET all
+router.get("/static/:type", async (req, res) => {
   const { type } = req.params;
-  
+
   // Predefined safe configuration
   const tableMap = {
-    titles: { table: 'title', columns: ['title'] },
-    qualifications: { table: 'qualfication', columns: ['qualification'] },
-    wards: { table: 'oyinwards', columns: ['ward', 'Quarter'] },
-    hontitles: { table: 'hontitle', columns: ['Htitle', 'titlerank'] },
-    states: { table: 'state', columns: ['statename', 'statecode'] }
+    titles: { table: "title", columns: ["title"] },
+    qualifications: { table: "qualfication", columns: ["qualification"] },
+    wards: { table: "oyinwards", columns: ["ward", "Quarter"] },
+    hontitles: { table: "hontitle", columns: ["Htitle", "titlerank"] },
+    states: { table: "state", columns: ["statename", "statecode"] },
   };
-  
-  const config = tableMap[type];
-  if (!config) return res.status(400).json({ error: 'Invalid type' });
-  
+
+  const config = Object.hasOwn(tableMap, type) ? tableMap[type] : null;
+  if (!config) return res.status(400).json({ error: "Invalid type" });
+
   // Build the query string directly (since table/column names can't be parameterized)
-  const safeCols = config.columns.map(col => `\`${col}\``).join(', ');
+  const safeCols = config.columns.map((col) => `\`${col}\``).join(", ");
   const safeTable = `\`${config.table}\``;
   const query = `SELECT ${safeCols} FROM ${safeTable}`;
-  
+
   try {
     // Using your custom request wrapper
     const result = await request(query).run();
@@ -1100,146 +1219,160 @@ router.get('/static/:type', async (req, res) => {
   }
 });
 
-router.get('/static/states', async (req, res) => {
+router.get("/static/states", async (req, res) => {
   try {
-    
-    const result = await request
-      `SELECT statename, statecode FROM state`.run();
+    const result = await request`SELECT statename, statecode FROM state`.run();
     res.json(result.recordset);
   } catch (err) {
-    console.error('Error fetching states:', err);
-    res.status(500).json({ error: 'Failed to fetch states' });
+    console.error("Error fetching states:", err);
+    res.status(500).json({ error: "Failed to fetch states" });
   }
 });
-
 
 // --- POST (Add) ---
 const tableMap = {
   titles: {
-    table: 'title',
-    columns: ['title']
+    table: "title",
+    columns: ["title"],
   },
   qualifications: {
-    table: 'Qualfication',
-    columns: ['qualification']
+    table: "Qualfication",
+    columns: ["qualification"],
   },
   wards: {
-    table: 'oyinwards',
-    columns: ['ward', 'Quarter']
+    table: "oyinwards",
+    columns: ["ward", "Quarter"],
   },
   hontitles: {
-    table: 'HonTitle',
-    columns: ['Htitle', 'titlerank']
-  }
+    table: "HonTitle",
+    columns: ["Htitle", "titlerank"],
+  },
 };
 
-router.post('/static/:type', async (req, res) => {
+router.post("/static/:type", async (req, res) => {
   const { type } = req.params;
-  const config = tableMap[type];
-  if (!config) return res.status(400).json({ error: 'Invalid type' });
+  const config = Object.hasOwn(tableMap, type) ? tableMap[type] : null;
+  if (!config) return res.status(400).json({ error: "Invalid type" });
 
   try {
-    const values = config.columns.map(col => req.body[col]);
-    if (values.some(val => val === undefined || val === null)) {
-      return res.status(400).json({ error: 'Missing required fields', required: config.columns });
+    const values = config.columns.map((col) => req.body[col]);
+    if (values.some((val) => val === undefined || val === null)) {
+      return res
+        .status(400)
+        .json({ error: "Missing required fields", required: config.columns });
     }
 
     const inputParams = {};
-    config.columns.forEach((col, i) => inputParams[`val${i}`] = values[i]);
+    config.columns.forEach((col, i) => (inputParams[`val${i}`] = values[i]));
 
     const query = `
-      INSERT INTO ${config.table} (${config.columns.join(', ')})
-      VALUES (${config.columns.map((_, i) => `@val${i}`).join(', ')})
+      INSERT INTO ${config.table} (${config.columns.join(", ")})
+      VALUES (${config.columns.map((_, i) => `@val${i}`).join(", ")})
     `;
 
     const result = await request(query).inputs(inputParams).run();
-    res.json({ success: true, message: `Inserted into ${type}`, rowsAffected: result.rowsAffected[0] });
-
+    res.json({
+      success: true,
+      message: `Inserted into ${type}`,
+      rowsAffected: result.rowsAffected[0],
+    });
   } catch (err) {
     console.error(`Insert error (${type}):`, err);
-    res.status(500).json({ error: `Failed to insert into ${type}`, details: err.message });
+    res
+      .status(500)
+      .json({ error: `Failed to insert into ${type}` });
   }
 });
 
 // --- PUT ---
-router.put('/static/:type', async (req, res) => {
+router.put("/static/:type", async (req, res) => {
   const { type } = req.params;
-  const config = tableMap[type];
-  if (!config) return res.status(400).json({ error: 'Invalid type' });
+  const config = Object.hasOwn(tableMap, type) ? tableMap[type] : null;
+  if (!config) return res.status(400).json({ error: "Invalid type" });
 
   try {
     const inputParams = {};
-    let whereClause = '';
+    let whereClause = "";
 
-    if (type === 'wards') {
+    if (type === "wards") {
       const { ward, Quarter } = req.query;
-      if (!ward || !Quarter) return res.status(400).json({ error: 'ward and Quarter required' });
-      whereClause = 'WHERE ward = @ward AND Quarter = @Quarter';
+      if (!ward || !Quarter)
+        return res.status(400).json({ error: "ward and Quarter required" });
+      whereClause = "WHERE ward = @ward AND Quarter = @Quarter";
       inputParams.ward = ward;
       inputParams.Quarter = Quarter;
-
-    } else if (type === 'hontitles') {
+    } else if (type === "hontitles") {
       const { Htitle, titlerank } = req.query;
-      if (!Htitle || !titlerank) return res.status(400).json({ error: 'Htitle and titlerank required' });
-      whereClause = 'WHERE Htitle = @Htitle AND titlerank = @titlerank';
+      if (!Htitle || !titlerank)
+        return res.status(400).json({ error: "Htitle and titlerank required" });
+      whereClause = "WHERE Htitle = @Htitle AND titlerank = @titlerank";
       inputParams.Htitle = Htitle;
       inputParams.titlerank = titlerank;
-
     } else {
       const { value } = req.query;
-      if (!value) return res.status(400).json({ error: 'value required for update' });
+      if (!value)
+        return res.status(400).json({ error: "value required for update" });
       whereClause = `WHERE ${config.columns[0]} = @value`;
       inputParams.value = value;
     }
 
-    config.columns.forEach(col => {
-      if (req.body[col] === undefined) throw new Error(`Missing new value for ${col}`);
+    config.columns.forEach((col) => {
+      if (req.body[col] === undefined)
+        throw new Error(`Missing new value for ${col}`);
       inputParams[`new_${col}`] = req.body[col];
     });
 
-    const setClause = config.columns.map(col => `${col} = @new_${col}`).join(', ');
+    const setClause = config.columns
+      .map((col) => `${col} = @new_${col}`)
+      .join(", ");
     const query = `UPDATE ${config.table} SET ${setClause} ${whereClause}`;
     const result = await request(query).inputs(inputParams).run();
 
     if (result.rowsAffected[0] === 0) {
-      return res.status(404).json({ error: 'No record found to update' });
+      return res.status(404).json({ error: "No record found to update" });
     }
 
-    res.json({ success: true, message: `Updated ${type}`, rowsAffected: result.rowsAffected[0] });
-
+    res.json({
+      success: true,
+      message: `Updated ${type}`,
+      rowsAffected: result.rowsAffected[0],
+    });
   } catch (err) {
     console.error(`Update error (${type}):`, err);
-    res.status(500).json({ error: `Failed to update ${type}`, details: err.message });
+    res
+      .status(500)
+      .json({ error: `Failed to update ${type}` });
   }
 });
 
 // --- DELETE ---
-router.delete('/static/:type', async (req, res) => {
+router.delete("/static/:type", async (req, res) => {
   const { type } = req.params;
-  const config = tableMap[type];
-  if (!config) return res.status(400).json({ error: 'Invalid type' });
+  const config = Object.hasOwn(tableMap, type) ? tableMap[type] : null;
+  if (!config) return res.status(400).json({ error: "Invalid type" });
 
   try {
     const inputParams = {};
-    let whereClause = '';
+    let whereClause = "";
 
-    if (type === 'wards') {
+    if (type === "wards") {
       const { ward, Quarter } = req.query;
-      if (!ward || !Quarter) return res.status(400).json({ error: 'ward and Quarter required' });
-      whereClause = 'WHERE ward = @ward AND Quarter = @Quarter';
+      if (!ward || !Quarter)
+        return res.status(400).json({ error: "ward and Quarter required" });
+      whereClause = "WHERE ward = @ward AND Quarter = @Quarter";
       inputParams.ward = ward;
       inputParams.Quarter = Quarter;
-
-    } else if (type === 'hontitles') {
+    } else if (type === "hontitles") {
       const { Htitle, titlerank } = req.query;
-      if (!Htitle || !titlerank) return res.status(400).json({ error: 'Htitle and titlerank required' });
-      whereClause = 'WHERE Htitle = @Htitle AND titlerank = @titlerank';
+      if (!Htitle || !titlerank)
+        return res.status(400).json({ error: "Htitle and titlerank required" });
+      whereClause = "WHERE Htitle = @Htitle AND titlerank = @titlerank";
       inputParams.Htitle = Htitle;
       inputParams.titlerank = titlerank;
-
     } else {
       const { value } = req.query;
-      if (!value) return res.status(400).json({ error: 'value required for deletion' });
+      if (!value)
+        return res.status(400).json({ error: "value required for deletion" });
       whereClause = `WHERE ${config.columns[0]} = @value`;
       inputParams.value = value;
     }
@@ -1248,35 +1381,31 @@ router.delete('/static/:type', async (req, res) => {
     const result = await request(query).inputs(inputParams).run();
 
     if (result.rowsAffected[0] === 0) {
-      return res.status(404).json({ error: 'No record found to delete' });
+      return res.status(404).json({ error: "No record found to delete" });
     }
 
-    res.json({ success: true, message: `Deleted from ${type}`, rowsAffected: result.rowsAffected[0] });
-
+    res.json({
+      success: true,
+      message: `Deleted from ${type}`,
+      rowsAffected: result.rowsAffected[0],
+    });
   } catch (err) {
     console.error(`Delete error (${type}):`, err);
-    res.status(500).json({ error: `Failed to delete from ${type}`, details: err.message });
+    res
+      .status(500)
+      .json({ error: `Failed to delete from ${type}` });
   }
 });
-
 
 //Standard Expenses
-// GET all
-router.get('/stdxpenses', async (req, res) => {
-  try {
-    const result = await request` expscode, expsdesc FROM stdxpenses`.run();
-    res.json(result.recordset);
-  } catch (err) {
-    res.status(500).json({ error: 'Failed to fetch' });
-  }
-});
-
 // POST
-router.post('/stdxpenses', async (req, res) => {
+router.post("/stdxpenses", async (req, res) => {
   const { expscode, expsdesc } = req.body;
 
   if (!expscode || !expsdesc) {
-    return res.status(400).json({ error: 'Both expscode and expsdesc are required' });
+    return res
+      .status(400)
+      .json({ error: "Both expscode and expsdesc are required" });
   }
 
   try {
@@ -1289,18 +1418,22 @@ router.post('/stdxpenses', async (req, res) => {
 
     res.json({ success: true, rowsAffected: result.rowsAffected[0] });
   } catch (err) {
-    console.error('Insert StdExpense Error:', err);
-    res.status(500).json({ error: 'Failed to insert stdxpense', details: err.message });
+    console.error("Insert StdExpense Error:", err);
+    res
+      .status(500)
+      .json({ error: "Failed to insert stdxpense" });
   }
 });
 
 // PUT
-router.put('/stdxpenses', async (req, res) => {
+router.put("/stdxpenses", async (req, res) => {
   const { expscode } = req.query;
   const { expsdesc } = req.body;
 
   if (!expscode || !expsdesc) {
-    return res.status(400).json({ error: 'expscode (query) and expsdesc (body) are required' });
+    return res
+      .status(400)
+      .json({ error: "expscode (query) and expsdesc (body) are required" });
   }
 
   try {
@@ -1313,22 +1446,24 @@ router.put('/stdxpenses', async (req, res) => {
       .run();
 
     if (result.rowsAffected[0] === 0) {
-      return res.status(404).json({ error: 'Expense code not found' });
+      return res.status(404).json({ error: "Expense code not found" });
     }
 
     res.json({ success: true, rowsAffected: result.rowsAffected[0] });
   } catch (err) {
-    console.error('Update StdExpense Error:', err);
-    res.status(500).json({ error: 'Failed to update stdxpense', details: err.message });
+    console.error("Update StdExpense Error:", err);
+    res
+      .status(500)
+      .json({ error: "Failed to update stdxpense" });
   }
 });
 
 // DELETE
-router.delete('/stdxpenses', async (req, res) => {
+router.delete("/stdxpenses", async (req, res) => {
   const { expscode } = req.query;
 
   if (!expscode) {
-    return res.status(400).json({ error: 'expscode is required' });
+    return res.status(400).json({ error: "expscode is required" });
   }
 
   try {
@@ -1340,22 +1475,26 @@ router.delete('/stdxpenses', async (req, res) => {
       .run();
 
     if (result.rowsAffected[0] === 0) {
-      return res.status(404).json({ error: 'Expense code not found' });
+      return res.status(404).json({ error: "Expense code not found" });
     }
 
     res.json({ success: true, rowsAffected: result.rowsAffected[0] });
   } catch (err) {
-    console.error('Delete StdExpense Error:', err);
-    res.status(500).json({ error: 'Failed to delete stdxpense', details: err.message });
+    console.error("Delete StdExpense Error:", err);
+    res
+      .status(500)
+      .json({ error: "Failed to delete stdxpense" });
   }
 });
 
 // POST income class
-router.post('/incomeclass', async (req, res) => {
+router.post("/incomeclass", async (req, res) => {
   const { incomecode, incomedesc } = req.body;
 
   if (!incomecode || !incomedesc) {
-    return res.status(400).json({ error: 'Both incomecode and incomedesc are required.' });
+    return res
+      .status(400)
+      .json({ error: "Both incomecode and incomedesc are required." });
   }
 
   try {
@@ -1363,24 +1502,25 @@ router.post('/incomeclass', async (req, res) => {
       INSERT INTO incomeclassification (incomecode, incomedesc)
       VALUES (@incomecode, @incomedesc)
     `)
-    .inputs({ incomecode, incomedesc })
-    .run();
+      .inputs({ incomecode, incomedesc })
+      .run();
 
-    res.json({ success: true, message: 'Income classification added.' });
-
+    res.json({ success: true, message: "Income classification added." });
   } catch (err) {
-    console.error('Insert Error:', err);
-    res.status(500).json({ error: 'Insert failed', details: err.message });
+    console.error("Insert Error:", err);
+    res.status(500).json({ error: "Insert failed" });
   }
 });
 
 // PUT
-router.put('/incomeclass', async (req, res) => {
+router.put("/incomeclass", async (req, res) => {
   const { incomecode } = req.query;
   const { incomedesc } = req.body;
 
   if (!incomecode || !incomedesc) {
-    return res.status(400).json({ error: 'incomecode and incomedesc are required.' });
+    return res
+      .status(400)
+      .json({ error: "incomecode and incomedesc are required." });
   }
 
   try {
@@ -1389,27 +1529,28 @@ router.put('/incomeclass', async (req, res) => {
       SET incomedesc = @incomedesc
       WHERE incomecode = @incomecode
     `)
-    .inputs({ incomecode, incomedesc })
-    .run();
+      .inputs({ incomecode, incomedesc })
+      .run();
 
     if (result.rowsAffected[0] === 0) {
-      return res.status(404).json({ error: 'Income classification not found.' });
+      return res
+        .status(404)
+        .json({ error: "Income classification not found." });
     }
 
-    res.json({ success: true, message: 'Income classification updated.' });
-
+    res.json({ success: true, message: "Income classification updated." });
   } catch (err) {
-    console.error('Update Error:', err);
-    res.status(500).json({ error: 'Update failed', details: err.message });
+    console.error("Update Error:", err);
+    res.status(500).json({ error: "Update failed" });
   }
 });
 
 // DELETE
-router.delete('/incomeclass', async (req, res) => {
+router.delete("/incomeclass", async (req, res) => {
   const { incomecode } = req.query;
 
   if (!incomecode) {
-    return res.status(400).json({ error: 'incomecode is required.' });
+    return res.status(400).json({ error: "incomecode is required." });
   }
 
   try {
@@ -1417,25 +1558,26 @@ router.delete('/incomeclass', async (req, res) => {
       DELETE FROM incomeclassification
       WHERE incomecode = @incomecode
     `)
-    .inputs({ incomecode })
-    .run();
+      .inputs({ incomecode })
+      .run();
 
     if (result.rowsAffected[0] === 0) {
-      return res.status(404).json({ error: 'Income classification not found.' });
+      return res
+        .status(404)
+        .json({ error: "Income classification not found." });
     }
 
-    res.json({ success: true, message: 'Income classification deleted.' });
-
+    res.json({ success: true, message: "Income classification deleted." });
   } catch (err) {
-    console.error('Delete Error:', err);
-    res.status(500).json({ error: 'Delete failed', details: err.message });
+    console.error("Delete Error:", err);
+    res.status(500).json({ error: "Delete failed" });
   }
 });
 
 // ===== OCDA Expenses Analysis
-router.get('/ocda-expenses-analysis', verifyToken, async (req, res) => {
+router.get("/ocda-expenses-analysis", async (req, res) => {
   try {
-    const { start, end, code = 'ALL', mode = 'summary' } = req.query;
+    const { start, end, code = "ALL", mode = "summary" } = req.query;
 
     const where = [];
     const params = {};
@@ -1448,15 +1590,16 @@ router.get('/ocda-expenses-analysis', verifyToken, async (req, res) => {
       where.push(`docdate <= @end`);
       params.end = end;
     }
-    if (code !== 'ALL') {
+    if (code !== "ALL") {
       where.push(`e.project = @code`);
       params.code = code;
     }
 
-    const whereClause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const whereClause = where.length ? `WHERE ${where.join(" AND ")}` : "";
 
-    const query = mode === 'summary'
-      ? `
+    const query =
+      mode === "summary"
+        ? `
         SELECT 
           e.project AS code, 
           s.expsdesc AS description, 
@@ -1466,11 +1609,12 @@ router.get('/ocda-expenses-analysis', verifyToken, async (req, res) => {
         ${whereClause}
         GROUP BY e.project, s.expsdesc
         ORDER BY e.project`
-      : `
+        : `
         SELECT 
           e.project AS code,
           s.expsdesc AS description,
           DATE_FORMAT(e.docdate, '%Y-%m-%d') AS date, 
+          e.voucher AS voucher,
           e.remarks AS remark, 
           e.amount
         FROM ocdaexpenses e
@@ -1480,56 +1624,49 @@ router.get('/ocda-expenses-analysis', verifyToken, async (req, res) => {
 
     const result = await request(query).inputs(params).run();
     res.json(result.recordset);
-
   } catch (err) {
-    console.error('OCDA Expenses Analysis error:', err);
-    res.status(500).json({ message: 'Server error' });
+    console.error("OCDA Expenses Analysis error:", err);
+    res.status(500).json({ message: "Server error" });
   }
 });
 
-
 // ===== OCDA Income Analysis
-router.get('/ocda-income-analysis', verifyToken, async (req, res) => {
+router.get("/ocda-income-analysis", async (req, res) => {
   try {
-    const { start, end, code = 'ALL', mode = 'summary' } = req.query;
+    const { start, end, code = "ALL", mode = "summary" } = req.query;
     const whereConditions = [];
-    const params = {}; 
-
-    console.log('--- Debugging Parameter Issues (Admin.js) ---');
-    console.log('1. Original code from req.query:', code);
+    const params = {};
 
     let decodedCode = code;
-    if (code !== 'ALL') {
-        try {
-            decodedCode = decodeURIComponent(code); 
-        } catch (e) {
-            console.warn("Failed to decode 'code' parameter:", code, e);
-            decodedCode = code;
-        }
+    if (code !== "ALL") {
+      try {
+        decodedCode = decodeURIComponent(code);
+      } catch (e) {
+        console.warn("Failed to decode 'code' parameter:", code, e);
+        decodedCode = code;
+      }
     }
-    console.log('2. Decoded code (before adding wildcards):', decodedCode); 
 
     if (start) {
       whereConditions.push(`ml.transdate >= @start`);
       params.start = start;
     }
     if (end) {
-      whereConditions.push(`ml.transdate <= @end`); 
+      whereConditions.push(`ml.transdate <= @end`);
       params.end = end;
     }
-    if (decodedCode !== 'ALL') {
+    if (decodedCode !== "ALL") {
       whereConditions.push(`ml.remark LIKE @code`);
-      params.code = `%${decodedCode}%`; 
+      params.code = `%${decodedCode}%`;
     }
 
-    const whereClause = whereConditions.length ? `WHERE ${whereConditions.join(' AND ')}` : '';
-
-    console.log('3. Final params object sent to db-wrapper:', params); 
-    console.log('--- End Debugging Parameter Issues (Admin.js) ---');
+    const whereClause = whereConditions.length
+      ? `WHERE ${whereConditions.join(" AND ")}`
+      : "";
 
     let result;
 
-    if (mode === 'summary') {
+    if (mode === "summary") {
       const query = `
         SELECT
           IFNULL(ic.incomecode, 'No Code') AS code,
@@ -1543,28 +1680,23 @@ router.get('/ocda-income-analysis', verifyToken, async (req, res) => {
         ORDER BY ic.incomecode
       `;
 
-      console.log('Summary Query being sent:', query); 
-      console.log('Summary Params object being sent:', params);
-
       // Pass the 'params' object to .inputs()
       result = await request(query).inputs(params).run();
       res.json(result.recordset);
-
-    } else { // mode === 'details'
+    } else {
+      // mode === 'details'
       const query = `
         SELECT
           ml.remark AS code,
           DATE_FORMAT(ml.transdate, '%Y-%m-%d') AS date,
           ml.amount,
-          CONCAT(IFNULL(ml.phoneno, ''), '(', IFNULL(m.Surname, ''), ' ', IFNULL(m.othernames, ''), ')') AS phoneno_name,
-          ml.remark AS transaction_description
+          CONCAT(IFNULL(ml.phoneno, ''), '(', IFNULL(m.Title,''), ' ', IFNULL(m.Surname, ''), ' ', IFNULL(m.othernames, ''), ')') AS phoneno_name,
+          ml.remark AS transaction_description,
+          ml.comment AS comment
         FROM memberledger ml
         LEFT JOIN members m ON ml.phoneno = m.PhoneNumber
         ${whereClause}
         ORDER BY ml.remark, ml.transdate`;
-
-      console.log('Details Query being sent:', query);
-      console.log('Details Params object being sent:', params);
 
       // Pass the 'params' object to .inputs()
       const queryResult = await request(query).inputs(params).run();
@@ -1574,14 +1706,15 @@ router.get('/ocda-income-analysis', verifyToken, async (req, res) => {
         if (!acc[code]) {
           acc[code] = {
             code: code,
-            transactions: []
+            transactions: [],
           };
         }
         acc[code].transactions.push({
           date: row.date,
           phoneno_name: row.phoneno_name,
           amount: row.amount,
-          transaction_description: row.transaction_description || ''
+          transaction_description: row.transaction_description || "",
+          comment: row.comment || "",
         });
         return acc;
       }, {});
@@ -1589,15 +1722,18 @@ router.get('/ocda-income-analysis', verifyToken, async (req, res) => {
       const formattedResults = Object.values(groupedResults);
       res.json(formattedResults);
     }
-
   } catch (err) {
-    console.error('OCDA Income Analysis error:', err);
-    res.status(500).json({ message: 'Server error', details: err.sqlMessage || err.message });
+    console.error("OCDA Income Analysis error:", err);
+    res
+      .status(500)
+      .json({
+        message: "Server error",
+      });
   }
 });
 
 // GET /admin/members-summary
-router.get('/members-summary', verifyToken, async (req, res) => {
+router.get("/members-summary", async (req, res) => {
   try {
     const result = await request(`
       SELECT Quarters, Ward
@@ -1611,7 +1747,7 @@ router.get('/members-summary', verifyToken, async (req, res) => {
     const quartersSet = new Set();
     const wardsSet = new Set();
 
-    members.forEach(m => {
+    members.forEach((m) => {
       quartersSet.add(m.Quarters);
       wardsSet.add(m.Ward);
     });
@@ -1620,50 +1756,52 @@ router.get('/members-summary', verifyToken, async (req, res) => {
     const wards = Array.from(wardsSet).sort();
 
     const data = {};
-    wards.forEach(ward => {
+    wards.forEach((ward) => {
       data[ward] = {};
-      quarters.forEach(quarter => {
+      quarters.forEach((quarter) => {
         data[ward][quarter] = 0;
       });
     });
 
-    members.forEach(m => {
+    members.forEach((m) => {
       if (data[m.Ward] && data[m.Ward][m.Quarters] !== undefined) {
         data[m.Ward][m.Quarters] += 1;
       }
     });
 
     const wardTotals = {};
-    wards.forEach(ward => {
+    wards.forEach((ward) => {
       wardTotals[ward] = quarters.reduce((sum, q) => sum + data[ward][q], 0);
     });
 
     const quarterTotals = {};
-    quarters.forEach(quarter => {
-      quarterTotals[quarter] = wards.reduce((sum, w) => sum + data[w][quarter], 0);
+    quarters.forEach((quarter) => {
+      quarterTotals[quarter] = wards.reduce(
+        (sum, w) => sum + data[w][quarter],
+        0,
+      );
     });
 
     const grandTotal = members.length;
 
     res.json({ wards, quarters, data, wardTotals, quarterTotals, grandTotal });
-
   } catch (err) {
-    console.error('Fetch Members Summary Error:', err);
-    res.status(500).json({ message: 'Failed to fetch members summary' });
+    console.error("Fetch Members Summary Error:", err);
+    res.status(500).json({ message: "Failed to fetch members summary" });
   }
 });
 
 // POST: Create notice/event
-router.post('/notices', verifyToken, async (req, res) => {
+router.post("/notices", async (req, res) => {
   const { title, content, type } = req.body;
-  const created_by = req.adminId;
+  const created_by = req.admin.id;
 
   if (!title || !content || !type) {
-    return res.status(400).json({ message: 'All fields are required.' });
+    return res.status(400).json({ message: "All fields are required." });
   }
 
   if (!created_by) {
-    return res.status(401).json({ message: 'Invalid or missing admin token.' });
+    return res.status(401).json({ message: "Invalid or missing admin token." });
   }
 
   try {
@@ -1671,164 +1809,177 @@ router.post('/notices', verifyToken, async (req, res) => {
       INSERT INTO notices (title, content, type, created_by)
       VALUES (@title, @content, @type, @created_by)
     `)
-    .inputs({ title, content, type, created_by })
-    .run();
+      .inputs({ title, content, type, created_by })
+      .run();
 
-    res.json({ success: true, message: 'Notice/Event posted' });
-
+    res.json({ success: true, message: "Notice/Event posted" });
   } catch (err) {
-    console.error('Error posting notice:', err);
-    res.status(500).json({ message: 'Failed to post notice/event', error: err.message });
+    console.error("Error posting notice:", err);
+    res
+      .status(500)
+      .json({ message: "Failed to post notice/event" });
   }
 });
 
 // GET: All notices/events (for both admin and member dashboards)
-router.get('/notices', async (req, res) => {
+router.get("/notices", async (req, res) => {
   try {
-    
-    const result = await request
-      `SELECT id, title, content, type, created_at FROM notices ORDER BY created_at DESC`.run();
+    const result =
+      await request`SELECT id, title, content, type, created_at FROM notices where type in ('notice', 'event') ORDER BY created_at DESC`.run();
     res.json(result.recordset);
   } catch (err) {
-    res.status(500).json({ message: 'Failed to fetch notices/events' });
+    res.status(500).json({ message: "Failed to fetch notices/events" });
   }
 });
 
 //Edit Notice/Event
-router.put('/notices/:id', verifyToken, async (req, res) => {
+router.put("/notices/:id", async (req, res) => {
   const { id } = req.params;
   const { title, content, type } = req.body;
 
   if (!title || !content || !type) {
-    return res.status(400).json({ message: 'All fields are required.' });
+    return res.status(400).json({ message: "All fields are required." });
   }
 
   try {
     const result = await request(`
       UPDATE notices 
       SET title = @title, content = @content, type = @type
-      WHERE id = @id
+      WHERE id = @id AND type IN ('notice', 'event')
     `)
-    .inputs({ id, title, content, type })
-    .run();
+      .inputs({ id, title, content, type })
+      .run();
 
     if (result.rowsAffected[0] === 0) {
-      return res.status(404).json({ message: 'Notice not found.' });
+      return res.status(404).json({ message: "Notice not found." });
     }
 
-    res.json({ success: true, message: 'Notice updated successfully.' });
-
+    res.json({ success: true, message: "Notice updated successfully." });
   } catch (err) {
-    console.error('Error updating notice:', err);
-    res.status(500).json({ message: 'Failed to update notice' });
+    console.error("Error updating notice:", err);
+    res.status(500).json({ message: "Failed to update notice" });
   }
 });
 
 //delete Notice/Event
-router.delete('/notices/:id', verifyToken, async (req, res) => {
+router.delete("/notices/:id", async (req, res) => {
   try {
-     const {id} = req.params;
-    const result = await request
-    `DELETE FROM notices WHERE id = @id`
-      .inputs({id})
+    const { id } = req.params;
+    const result = await request`DELETE FROM notices WHERE id = @id AND type IN ('notice', 'event')`
+      .inputs({ id })
       .run();
-      
 
     if (result.rowsAffected[0] === 0) {
-      return res.status(404).json({ message: 'Notice not found.' });
+      return res.status(404).json({ message: "Notice not found." });
     }
 
-    res.json({ success: true, message: 'Notice deleted successfully.' });
+    res.json({ success: true, message: "Notice deleted successfully." });
   } catch (err) {
-    console.error('Error deleting notice:', err);
-    res.status(500).json({ message: 'Failed to delete notice' });
+    console.error("Error deleting notice:", err);
+    res.status(500).json({ message: "Failed to delete notice" });
   }
 });
 
 //Change PhoneNumber
-router.put('/change-phone', verifyToken, async (req, res) => {
-    const { oldPhone, newPhone } = req.body;
+router.put("/change-phone", async (req, res) => {
+  const oldPhone = text(req.body?.oldPhone), newPhone = normalisePhone(req.body?.newPhone);
 
-    if (!oldPhone || !newPhone) {
-        return res.status(400).json({ message: 'Both old and new phone numbers are required.' });
-    }
+  if (!oldPhone || !newPhone) {
+    return res
+      .status(400)
+      .json({ message: "Both old and new phone numbers are required." });
+  }
 
-    // Initialize an empty connection variable for the transaction
-    let connection; 
+  if (!PHONE_RE.test(newPhone)) {
+    return res.status(400).json({ message: "Enter the new number as a Nigerian mobile number, e.g. 08012345678." });
+  }
 
-    try {
-        // --- Step 1: Check if old phone exists (using db-wrapper) ---
-        const oldCheck = await request(`
+  // Initialize an empty connection variable for the transaction
+  let connection;
+
+  try {
+    // --- Step 1: Check if old phone exists (using db-wrapper) ---
+    const oldCheck = await request(`
             SELECT 1 FROM members WHERE PhoneNumber = @oldPhone
         `)
-        .inputs({ oldPhone })
-        .run();
+      .inputs({ oldPhone })
+      .run();
 
-        if (oldCheck.recordset.length === 0) {
-            return res.status(404).json({ message: 'Old phone number not found.' });
-        }
+    if (oldCheck.recordset.length === 0) {
+      return res.status(404).json({ message: "Old phone number not found." });
+    }
 
-        // --- Step 2: Check if new phone already exists (using db-wrapper) ---
-        const newCheck = await request(`
-            SELECT 1 FROM members WHERE PhoneNumber = @newPhone
+    // --- Step 2: Check if new phone already exists (using db-wrapper) ---
+    const newCheck = await request(`
+            SELECT 1 FROM members WHERE PhoneNumber IN (@a, @b, @c) AND PhoneNumber <> @oldPhone
         `)
-        .inputs({ newPhone })
-        .run();
+      .inputs({ a: phoneVariants(newPhone)[0], b: phoneVariants(newPhone)[1], c: phoneVariants(newPhone)[2], oldPhone })
+      .run();
 
-        if (newCheck.recordset.length > 0) {
-            return res.status(409).json({ message: 'New phone number already exists.' });
-        }
+    if (newCheck.recordset.length > 0) {
+      return res
+        .status(409)
+        .json({ message: "New phone number already exists." });
+    }
 
-        // --- Step 3: Begin Transaction (direct mysql2/promise interaction) ---
-        // Get a connection from the pool for the transaction
-        connection = await pool.getConnection();
-        await connection.beginTransaction(); // Start the transaction
+    // --- Step 3: Begin Transaction (direct mysql2/promise interaction) ---
+    // Get a connection from the pool for the transaction
+    connection = await pool.getConnection();
+    await connection.beginTransaction(); // Start the transaction
 
-        try {
-            // --- Step 4: Update in `members` table ---
-            // Using '?' placeholders for direct mysql2/promise execute method
-            const updateMembersQuery = `
+    try {
+      // --- Step 4: Update in `members` table ---
+      // Using '?' placeholders for direct mysql2/promise execute method
+      const updateMembersQuery = `
                 UPDATE members SET PhoneNumber = ? WHERE PhoneNumber = ?
             `;
-            await connection.execute(updateMembersQuery, [newPhone, oldPhone]);
+      await connection.execute(updateMembersQuery, [newPhone, oldPhone]);
 
-            // --- Step 5: Update in `memberledger` table ---
-            const updateLedgerQuery = `
+      // --- Step 5: Update in `memberledger` table ---
+      const updateLedgerQuery = `
                 UPDATE memberledger SET phoneno = ? WHERE phoneno = ?
             `;
-            await connection.execute(updateLedgerQuery, [newPhone, oldPhone]);
+      await connection.execute(updateLedgerQuery, [newPhone, oldPhone]);
 
-            // --- Step 6: Commit Transaction ---
-            await connection.commit();
-            res.status(200).json({ message: 'Phone number updated successfully in all records.' });
-
-        } catch (transactionErr) {
-            // --- Step 7: Rollback Transaction on error ---
-            await connection.rollback();
-            console.error('Transaction error:', transactionErr);
-            res.status(500).json({ message: 'Transaction failed. Changes rolled back.' });
-        } finally {
-            // Ensure the connection is released back to the pool
-            if (connection) {
-                connection.release();
-            }
-        }
-
-    } catch (err) {
-        console.error('Change Phone Server Error:', err);
-        // Ensure connection is released even if initial checks fail before transaction starts
-        if (connection) { 
-            connection.release();
-        }
-        res.status(500).json({ message: 'Server error.' });
+      // --- Step 6: Commit Transaction ---
+      await connection.commit();
+      res
+        .status(200)
+        .json({ message: "Phone number updated successfully in all records." });
+    } catch (transactionErr) {
+      // --- Step 7: Rollback Transaction on error ---
+      await connection.rollback();
+      console.error("Transaction error:", transactionErr);
+      res
+        .status(500)
+        .json({ message: "Transaction failed. Changes rolled back." });
+    } finally {
+      // Ensure the connection is released back to the pool
+      if (connection) {
+        connection.release();
+        connection = null;
+      }
     }
+  } catch (err) {
+    console.error("Change Phone Server Error:", err);
+    // Ensure connection is released even if initial checks fail before transaction starts
+    if (connection) {
+      connection.release();
+    }
+    res.status(500).json({ message: "Server error." });
+  }
 });
 
-router.put('/merge-phone', verifyToken, async (req, res) => {
-  const { firstPhone, secondPhone } = req.body;
+//Merge PhoneNumber
+router.put("/merge-phone", async (req, res) => {
+  const firstPhone = text(req.body?.firstPhone), secondPhone = text(req.body?.secondPhone);
 
   if (!firstPhone || !secondPhone || firstPhone === secondPhone) {
-    return res.status(400).json({ message: 'Both phone numbers are required and must be different.' });
+    return res
+      .status(400)
+      .json({
+        message: "Both phone numbers are required and must be different.",
+      });
   }
 
   let connection; // For managing transaction safely
@@ -1838,11 +1989,15 @@ router.put('/merge-phone', verifyToken, async (req, res) => {
     const checkPhones = await request(`
       SELECT PhoneNumber FROM members WHERE PhoneNumber IN (@firstPhone, @secondPhone)
     `)
-    .inputs({ firstPhone, secondPhone })
-    .run();
+      .inputs({ firstPhone, secondPhone })
+      .run();
 
     if (checkPhones.recordset.length < 2) {
-      return res.status(404).json({ message: 'One or both phone numbers not found in members table.' });
+      return res
+        .status(404)
+        .json({
+          message: "One or both phone numbers not found in members table.",
+        });
     }
 
     // --- Step 2: Start transaction ---
@@ -1864,22 +2019,305 @@ router.put('/merge-phone', verifyToken, async (req, res) => {
 
       // --- Step 5: Commit transaction ---
       await connection.commit();
-      res.status(200).json({ message: 'Phone numbers merged successfully.' });
-
+      res.status(200).json({ message: "Phone numbers merged successfully." });
     } catch (transactionErr) {
       await connection.rollback();
-      console.error('Merge Transaction Error:', transactionErr);
-      res.status(500).json({ message: 'Transaction failed. Changes rolled back.' });
-
+      console.error("Merge Transaction Error:", transactionErr);
+      res
+        .status(500)
+        .json({ message: "Transaction failed. Changes rolled back." });
     } finally {
       if (connection) connection.release();
+      connection = null;
     }
-
   } catch (err) {
-    console.error('Merge Phone Server Error:', err);
+    console.error("Merge Phone Server Error:", err);
     if (connection) connection.release();
-    res.status(500).json({ message: 'Server error.' });
+    res.status(500).json({ message: "Server error." });
   }
 });
 
-module.exports = router;
+// ===== CONTACT US (Item 2) =====
+// GET: Public - fetch contact us content
+router.get("/contactus", async (req, res) => {
+  try {
+    const result = await request(`
+      SELECT id, title, content, created_at
+      FROM notices
+      WHERE type = 'contact'
+      ORDER BY created_at DESC
+      LIMIT 1
+    `).run();
+    res.json(result.recordset[0] || null);
+  } catch (err) {
+    console.error("Fetch contact us error:", err);
+    res.status(500).json({ message: "Failed to fetch contact us content" });
+  }
+});
+
+// POST: Admin - save/update contact us content
+router.post("/contactus", async (req, res) => {
+  const { title, content } = req.body;
+  if (!title || !content) {
+    return res.status(400).json({ message: "Title and content are required" });
+  }
+  try {
+    // Delete existing contact entry and replace (only one record needed)
+    await request(`DELETE FROM notices WHERE type = 'contact'`).run();
+    await request(`
+      INSERT INTO notices (title, content, type, created_by)
+      VALUES (@title, @content, 'contact', @created_by)
+    `)
+      .inputs({ title, content, created_by: req.admin.id })
+      .run();
+    res.json({ message: "Contact Us content updated successfully" });
+  } catch (err) {
+    console.error("Save contact us error:", err);
+    res.status(500).json({ message: "Failed to save contact us content" });
+  }
+});
+
+// ===== FAQ (Item 3) =====
+// GET: Public - fetch all FAQ entries
+router.get("/faq", async (req, res) => {
+  try {
+    const result = await request(`
+      SELECT id, title AS question, content AS answer, created_at
+      FROM notices
+      WHERE type = 'faq'
+      ORDER BY created_at ASC
+    `).run();
+    res.json(result.recordset);
+  } catch (err) {
+    console.error("Fetch FAQ error:", err);
+    res.status(500).json({ message: "Failed to fetch FAQ" });
+  }
+});
+
+// POST: Admin - add FAQ entry
+router.post("/faq", async (req, res) => {
+  const { question, answer } = req.body;
+  if (!question || !answer) {
+    return res.status(400).json({ message: "Question and answer are required" });
+  }
+  try {
+    await request(`
+      INSERT INTO notices (title, content, type, created_by)
+      VALUES (@question, @answer, 'faq', @created_by)
+    `)
+      .inputs({ question, answer, created_by: req.admin.id })
+      .run();
+    res.json({ message: "FAQ entry added successfully" });
+  } catch (err) {
+    console.error("Add FAQ error:", err);
+    res.status(500).json({ message: "Failed to add FAQ entry" });
+  }
+});
+
+// PUT: Admin - edit FAQ entry
+router.put("/faq/:id", async (req, res) => {
+  const { id } = req.params;
+  const { question, answer } = req.body;
+  if (!question || !answer) {
+    return res.status(400).json({ message: "Question and answer are required" });
+  }
+  try {
+    const result = await request(`
+      UPDATE notices SET title = @question, content = @answer
+      WHERE id = @id AND type = 'faq'
+    `)
+      .inputs({ id, question, answer })
+      .run();
+    if (result.rowsAffected[0] === 0) {
+      return res.status(404).json({ message: "FAQ entry not found" });
+    }
+    res.json({ message: "FAQ entry updated successfully" });
+  } catch (err) {
+    console.error("Update FAQ error:", err);
+    res.status(500).json({ message: "Failed to update FAQ entry" });
+  }
+});
+
+// DELETE: Admin - delete FAQ entry
+router.delete("/faq/:id", async (req, res) => {
+  const { id } = req.params;
+  try {
+    const result = await request(`DELETE FROM notices WHERE id = @id AND type = 'faq'`)
+      .inputs({ id })
+      .run();
+    if (result.rowsAffected[0] === 0) {
+      return res.status(404).json({ message: "FAQ entry not found" });
+    }
+    res.json({ message: "FAQ entry deleted successfully" });
+  } catch (err) {
+    console.error("Delete FAQ error:", err);
+    res.status(500).json({ message: "Failed to delete FAQ entry" });
+  }
+});
+
+// ===== FINAL ACCOUNT REPORT (Item 4) =====
+router.get("/final-account", async (req, res) => {
+  const { from, to } = req.query;
+
+  if (!from || !to) {
+    return res.status(400).json({ message: "Both from and to dates are required" });
+  }
+
+  // Enforce start date is 1st of month
+  const fromDate = new Date(from);
+  if (fromDate.getDate() !== 1) {
+    return res.status(400).json({ message: "Start date must be the 1st of a month" });
+  }
+
+  try {
+    // Get opening balance from monthlysummary — the openbalance of the period matching the from date
+    const fromPeriod = `${fromDate.getFullYear()}${String(fromDate.getMonth() + 1).padStart(2, "0")}`;
+
+    const openingResult = await request(`
+      SELECT Netbalance FROM monthlysummary
+      WHERE period < @fromPeriod
+      ORDER BY period DESC
+      LIMIT 1
+    `)
+      .inputs({ fromPeriod })
+      .run();
+
+    const openingBalance = openingResult.recordset.length > 0
+      ? openingResult.recordset[0].Netbalance
+      : 0;
+
+    // Total Income (b): sum of memberledger for period
+    const incomeResult = await request(`
+      SELECT IFNULL(SUM(amount), 0) AS totalIncome
+      FROM memberledger
+      WHERE transdate >= @from AND transdate <= @to
+    `)
+      .inputs({ from, to })
+      .run();
+    const totalIncome = incomeResult.recordset[0].totalIncome;
+
+    // Total Expenses (c): sum of ocdaexpenses for period
+    const expensesResult = await request(`
+      SELECT IFNULL(SUM(amount), 0) AS totalExpenses
+      FROM ocdaexpenses
+      WHERE docdate >= @from AND docdate <= @to
+    `)
+      .inputs({ from, to })
+      .run();
+    const totalExpenses = expensesResult.recordset[0].totalExpenses;
+
+    // Current Balance = a + b - c
+    const currentBalance = parseFloat(openingBalance) + parseFloat(totalIncome) - parseFloat(totalExpenses);
+
+    res.json({
+      fromDate: from,
+      toDate: to,
+      openingBalance: parseFloat(openingBalance),
+      totalIncome: parseFloat(totalIncome),
+      totalExpenses: parseFloat(totalExpenses),
+      currentBalance,
+    });
+  } catch (err) {
+    console.error("Final Account error:", err);
+    res.status(500).json({ message: "Failed to generate final account" });
+  }
+});
+
+// ===== MEMBER PAYMENT SCHEDULE REPORT =====
+router.get("/payment-schedule", async (req, res) => {
+  const { fromMonth, fromYear, toMonth, toYear, remark = "ALL" } = req.query;
+
+  if (!fromMonth || !fromYear || !toMonth || !toYear) {
+    return res.status(400).json({ message: "fromMonth, fromYear, toMonth, toYear are required" });
+  }
+
+  // Build start and end dates
+  const startDate = `${fromYear}-${String(fromMonth).padStart(2, "0")}-01`;
+  const endYear  = parseInt(toYear);
+  const endMon   = parseInt(toMonth);
+  const lastDay  = new Date(endYear, endMon, 0).getDate(); // last day of toMonth
+  const endDate  = `${endYear}-${String(endMon).padStart(2, "0")}-${lastDay}`;
+
+  // Validate range does not exceed 12 months
+  const startMs = new Date(startDate).getTime();
+  const endMs   = new Date(endDate).getTime();
+  const diffMonths =
+    (parseInt(toYear) - parseInt(fromYear)) * 12 +
+    (parseInt(toMonth) - parseInt(fromMonth));
+
+  if (diffMonths < 0) {
+    return res.status(400).json({ message: "End month must be after start month" });
+  }
+  if (diffMonths > 11) {
+    return res.status(400).json({ message: "Date range must not exceed 12 months" });
+  }
+
+  try {
+    let remarkFilter = "";
+    const params = { startDate, endDate };
+
+    if (remark !== "ALL") {
+      remarkFilter = "AND l.remark = @remark";
+      params.remark = remark;
+    }
+
+    const query = `
+      SELECT
+        m.PhoneNumber,
+        CONCAT(IFNULL(m.Title,''), ' ', m.Surname, ' ', m.othernames) AS fullname,
+        MONTH(l.transdate)  AS month,
+        YEAR(l.transdate)   AS year,
+        SUM(l.amount)       AS amount
+      FROM memberledger l
+      JOIN members m ON l.phoneno = m.PhoneNumber
+      WHERE l.transdate >= @startDate
+        AND l.transdate <= @endDate
+        ${remarkFilter}
+      GROUP BY l.phoneno, m.Title, m.Surname, m.othernames, YEAR(l.transdate), MONTH(l.transdate)
+      ORDER BY m.Surname, m.othernames, YEAR(l.transdate), MONTH(l.transdate)
+    `;
+
+    const result = await request(query).inputs(params).run();
+
+    // Build column list (ordered months in the range)
+    const columns = [];
+    let cy = parseInt(fromYear), cm = parseInt(fromMonth);
+    for (let i = 0; i <= diffMonths; i++) {
+      columns.push({ year: cy, month: cm });
+      cm++;
+      if (cm > 12) { cm = 1; cy++; }
+    }
+
+    // Pivot rows into members map
+    const membersMap = {};
+    result.recordset.forEach(row => {
+      const key = row.PhoneNumber;
+      if (!membersMap[key]) {
+        membersMap[key] = { fullname: row.fullname.trim(), payments: {} };
+      }
+      const colKey = `${row.year}-${String(row.month).padStart(2, "0")}`;
+      membersMap[key].payments[colKey] = parseFloat(row.amount);
+    });
+
+    // Build response rows
+    const members = Object.values(membersMap).map(m => {
+      let total = 0;
+      const monthly = columns.map(col => {
+        const key = `${col.year}-${String(col.month).padStart(2, "0")}`;
+        const amt = m.payments[key] || 0;
+        total += amt;
+        return amt;
+      });
+      return { fullname: m.fullname, monthly, total };
+    });
+
+    const grandTotal = members.reduce((s, m) => s + m.total, 0);
+
+    res.json({ columns, members, grandTotal });
+  } catch (err) {
+    console.error("Payment Schedule error:", err);
+    res.status(500).json({ message: "Failed to generate payment schedule" });
+  }
+});
+
+module.exports = guard(router);

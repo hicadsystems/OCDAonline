@@ -1,117 +1,38 @@
-document.addEventListener('DOMContentLoaded', () => {
-  const newsList = document.getElementById('newsList');
-  const toggleBtn = document.getElementById('toggleNewsView');
-  const pagination = document.getElementById('newsPagination');
-  const prevBtn = document.getElementById('prevPage');
-  const nextBtn = document.getElementById('nextPage');
-  const pageIndicator = document.getElementById('newsPageIndicator');
-  const yearFilter = document.getElementById('newsYearFilter');
+/* News & events: expandable list of notices. */
+document.addEventListener("DOMContentLoaded", async () => {
+  const list = document.getElementById("newsList");
+  if (!list) return;
+  const { escapeHtml, formatDate, isoDate } = window.OCDA;
 
-  let showAll = false;
-  let currentPage = 1;
-  const perPage = 5;
-  let totalPages = 1;
-  let currentYear = "";
-
-  // Fetch and render years in dropdown
-  async function loadYears() {
-    try {
-      const res = await fetch('/admin/notices?limit=all');
-      const data = await res.json();
-      const years = [...new Set(data.map(item => new Date(item.created_at).getFullYear()))];
-      years.sort((a, b) => b - a);
-      years.forEach(y => {
-        const opt = document.createElement('option');
-        opt.value = y;
-        opt.textContent = y;
-        yearFilter.appendChild(opt);
-      });
-    } catch (err) {
-      console.error("Failed to load year options:", err);
-    }
-  }
-
-  async function fetchNews() {
-    const url = new URL('/admin/notices', window.location.origin);
-    if (currentYear) url.searchParams.set('year', currentYear);
-
-    if (!showAll) {
-      url.searchParams.set('page', currentPage);
-      url.searchParams.set('perPage', perPage);
-    } else {
-      url.searchParams.set('limit', 100); // prevent overload
-    }
-
-    const res = await fetch(url);
-    return res.json();
-  }
-
-  async function renderNews() {
-    const data = await fetchNews();
-    newsList.innerHTML = '';
-
-    if (!data.length) {
-      newsList.innerHTML = '<li>No news or events found.</li>';
-      pagination.classList.add('hidden');
+  try {
+    const items = await window.OCDA.api("/admin/notices");
+    if (!Array.isArray(items) || items.length === 0) {
+      list.innerHTML = '<li class="empty">No notices or events have been posted yet. Check back soon.</li>';
       return;
     }
 
-    data.forEach(item => {
-      const li = document.createElement('li');
-      const date = new Date(item.created_at).toLocaleDateString();
-      li.classList.add('border', 'rounded', 'p-3', 'bg-white', 'shadow');
+    list.innerHTML = items.map((n) => {
+      const id = `notice-${escapeHtml(n.id)}`;
+      return `
+      <li class="notice" id="${id}">
+        <button type="button" aria-expanded="false" aria-controls="${id}-body">
+          <time datetime="${escapeHtml(isoDate(n.created_at))}">${escapeHtml(formatDate(n.created_at))}</time>
+          <span class="notice-title">${escapeHtml(n.title)}</span>
+          <span class="notice-kind" data-kind="${escapeHtml(n.type)}">${n.type === "event" ? "Event" : "Notice"}</span>
+        </button>
+        <div class="notice-body" id="${id}-body" hidden><div class="notice-body-inner">${escapeHtml(n.content || "No further details.")}</div></div>
+      </li>`;
+    }).join("");
 
-      li.innerHTML = `
-        <div class="flex justify-between items-center cursor-pointer news-header">
-          <span class="font-semibold">${item.title}</span>
-          <span class="text-xs text-gray-400">${date}</span>
-        </div>
-        <div class="news-content mt-2 text-sm text-gray-700 hidden">${item.content}</div>
-      `;
-      li.querySelector('.news-header').addEventListener('click', () => {
-        li.querySelector('.news-content').classList.toggle('hidden');
-      });
-      newsList.appendChild(li);
-    });
+    // One notice open at a time, animated, without the list jumping on phones
+    const accordion = window.OCDA.noticeAccordion(list);
 
-    // Handle pagination UI
-    if (showAll || data.length <= perPage) {
-      pagination.classList.add('hidden');
-    } else {
-      pagination.classList.remove('hidden');
-      pageIndicator.textContent = `Page ${currentPage}`;
-      prevBtn.disabled = currentPage === 1;
-      nextBtn.disabled = data.length < perPage;
-    }
+    // Open the notice linked from the home page, if any
+    const target = location.hash && document.getElementById(location.hash.slice(1));
+    const first = target ? target.querySelector("button") : list.querySelector("button");
+    if (first) accordion.toggle(first, true, { animate: false });
+    if (target) target.scrollIntoView({ block: "start" });
+  } catch (err) {
+    list.innerHTML = '<li class="empty">Notices couldn\'t be loaded. Refresh the page to try again.</li>';
   }
-
-  // Event Listeners
-  toggleBtn.addEventListener('click', () => {
-    showAll = !showAll;
-    currentPage = 1;
-    toggleBtn.textContent = showAll ? 'Show Latest 5' : 'Show All';
-    renderNews();
-  });
-
-  prevBtn.addEventListener('click', () => {
-    if (currentPage > 1) {
-      currentPage--;
-      renderNews();
-    }
-  });
-
-  nextBtn.addEventListener('click', () => {
-    currentPage++;
-    renderNews();
-  });
-
-  yearFilter.addEventListener('change', () => {
-    currentYear = yearFilter.value;
-    currentPage = 1;
-    renderNews();
-  });
-
-  // Init
-  loadYears();
-  renderNews();
 });
