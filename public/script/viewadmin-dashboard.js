@@ -1,6 +1,5 @@
 /* View-only administrator console. */
 document.getElementById("vaEnquiryForm").addEventListener("reset", (e) => setTimeout(() => e.target.querySelector("input[name=enquiryType]:checked")?.dispatchEvent(new Event("change")), 0));
-window.adminReady.then((me) => { if (me) document.getElementById("vaWho").textContent = me.fullname || ""; });
 
 // Modal
 let _vaRes = null;

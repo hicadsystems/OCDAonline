@@ -55,12 +55,6 @@ body.admin-ui #receiptDropdown .tab-sub-button {
 body.admin-ui #receiptDropdown .tab-sub-button:hover { background: var(--side-hover); color: var(--side-ink); }
 body.admin-ui #receiptDropdown .tab-sub-button.bg-gray-200 { background: var(--side-active); color: var(--side-ink); }
 body.admin-ui #receiptDropdown .tab-sub-button svg { width: 16px; height: 16px; opacity: .8; flex: none; }
-body.admin-ui .admin-nav .admin-logout {
-  display: flex; align-items: center; gap: 10px; width: 100%; margin-top: 14px;
-  padding: 9px 12px; border-radius: var(--radius-sm); font-size: 0.93rem; font-weight: 600;
-  color: var(--side-danger-ink); background: var(--side-danger-bg); border: 1px solid var(--side-danger-line);
-}
-body.admin-ui .admin-nav .admin-logout:hover { background: var(--danger); color: #fff; border-color: var(--danger); }
 
 /* Forms that sit in a row (static tables, codes): wrap instead of overflowing the card */
 body.admin-ui .admin-main form.flex { flex-wrap: wrap; }
@@ -402,15 +396,8 @@ body.admin-ui #sidebar.admin-side, body.admin-ui .va-side { border-right: 1px so
 body.admin-ui .va-side { background: var(--side-bg) !important; }
 body.admin-ui #receiptTabBtn .admin-caret { color: var(--side-muted); }
 
-/* Theme switch: sidebar row + icon button in the top bars */
-body.admin-ui .admin-nav .admin-theme {
-  display: flex; align-items: center; gap: 10px; width: 100%; margin-top: 14px;
-  padding: 9px 12px; border-radius: var(--radius-sm); font-size: 0.93rem; font-weight: 500;
-  color: var(--side-text); background: transparent; border: 1px solid var(--side-line); text-align: left;
-}
-body.admin-ui .admin-nav .admin-theme:hover { background: var(--side-hover); color: var(--side-ink); border-color: var(--side-line-strong); }
-body.admin-ui .admin-nav .admin-theme + .admin-logout { margin-top: 8px; }
-body.admin-ui .admin-theme svg, body.admin-ui .theme-icon-btn svg { width: 18px; height: 18px; flex: none; }
+/* Theme switch: icon button in the top bars */
+body.admin-ui .theme-icon-btn svg { width: 18px; height: 18px; flex: none; }
 body.admin-ui .theme-icon-btn {
   width: 40px; height: 40px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
   border: 1px solid var(--line-strong); background: transparent; color: var(--ink);
@@ -421,8 +408,6 @@ body.admin-ui .i-sun, [data-theme="dark"] body.admin-ui .i-moon { display: none;
 [data-theme="dark"] body.admin-ui .i-sun { display: block; }
 
 /* ---------- Lock screen and My security ---------- */
-body.admin-ui .admin-nav .admin-theme + .admin-theme { margin-top: 8px; }
-body.admin-ui .admin-nav .admin-theme > i, body.admin-ui .admin-nav .admin-theme > .lucide { display: inline-block; flex: none; width: 18px; height: 18px; }
 .sec-lock { position: fixed; inset: 0; z-index: 2147483000; display: grid; place-items: center; padding: 16px; overflow: auto; background: var(--paper, #0f2233); }
 .sec-lock.sec-see { background: rgba(0, 0, 0, .55); }
 .sec-card { width: 100%; max-width: 420px; padding: 24px; border-radius: 12px; background: var(--surface, #fff); color: var(--ink, #111); border: 1px solid var(--line, #ccc); }
@@ -436,3 +421,39 @@ body.admin-ui .admin-nav .admin-theme > i, body.admin-ui .admin-nav .admin-theme
 .sec-go:disabled { opacity: .6; }
 .sec-link { width: 100%; padding: 8px; margin-top: 6px; background: none; text-decoration: underline; }
 .sec-codes { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 10px; font-size: .8rem; }
+
+/* ---------- Account button and menu ---------- */
+body.admin-ui #sidebar.admin-side { overflow: hidden; }
+body.admin-ui #sidebar .admin-nav { flex: 1; min-height: 0; overflow-y: auto; }
+.account-foot { flex: none; padding: 10px; border-top: 1px solid var(--side-line); }
+body.admin-ui .account-btn {
+  display: flex; align-items: center; gap: 10px; width: 100%; height: auto; padding: 6px 8px; text-align: left;
+  border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--side-ink);
+}
+body.admin-ui .account-btn:hover, body.admin-ui .account-btn[aria-expanded="true"] { background: var(--side-hover); }
+.account-av {
+  flex: none; display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%;
+  background: var(--canopy-deep); color: #fff; font-size: 0.8rem; font-weight: 600; border: 1px solid var(--side-line-strong);
+}
+.account-who { flex: 1; min-width: 0; line-height: 1.25; }
+.account-who b, .account-who span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-who b { font-size: 0.9rem; font-weight: 600; }
+.account-who span { font-size: 0.76rem; color: var(--side-muted); }
+.account-caret { flex: none; width: 16px; height: 16px; color: var(--side-muted); transition: transform .15s; }
+.account-btn[aria-expanded="true"] .account-caret { transform: rotate(180deg); }
+body.admin-ui .va-header .account-btn { width: auto; max-width: 220px; }
+.va-header .account-caret { transform: rotate(180deg); }
+.va-header .account-btn[aria-expanded="true"] .account-caret { transform: none; }
+@media (max-width: 639px) { .va-header .account-who, .va-header .account-caret { display: none; } }
+.account-menu {
+  position: fixed; z-index: 55; width: 236px; max-width: calc(100vw - 16px); padding: 6px;
+  background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow-pop);
+}
+.account-menu button {
+  display: flex; align-items: center; gap: 12px; width: 100%; min-height: 42px; padding: 8px 12px;
+  border-radius: var(--radius-sm); font-size: 0.92rem; text-align: left; color: inherit; background: transparent;
+}
+.account-menu button:hover, .account-menu button:focus-visible { background: var(--surface-2); outline: none; }
+.account-menu svg { flex: none; width: 18px; height: 18px; color: var(--muted); }
+.account-line { height: 1px; margin: 6px 4px; background: var(--line); }
+@media (prefers-reduced-motion: reduce) { .account-caret { transition: none; } }

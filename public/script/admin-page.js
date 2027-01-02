@@ -1,6 +1,5 @@
-/* Admin console: name label and sidebar highlight. */
+/* Admin console: sidebar highlight. */
 (function () {
-  window.adminReady.then((me) => { if (me) document.getElementById("adminNameLabel").textContent = me.fullname || "Administrator"; });
   // Keep the sidebar highlight in step when moving between reports and other sections
   document.querySelectorAll(".tab-sub-button").forEach(function (b) {
     b.addEventListener("click", function () {
